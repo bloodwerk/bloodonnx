@@ -1,0 +1,383 @@
+{
+  "cli_timings": {
+    "cold_end_to_end_run": {
+      "cold_process_ns": 1195538,
+      "interpretation": "Each sample starts a new CLI process and session; warm refers to host/file-cache warmup, not Session.run reuse.",
+      "iterations": 11,
+      "median_process_ns": 930744,
+      "p95_process_ns": 1069325,
+      "raw_process_ns": [
+        1069325,
+        916900,
+        903799,
+        939008,
+        903578,
+        928950,
+        954759,
+        930744,
+        945004,
+        883495,
+        955495
+      ],
+      "warmup_processes": 3
+    },
+    "inspect_model_parse_validation_and_json": {
+      "cold_process_ns": 1128050,
+      "interpretation": "Each sample starts a new CLI process and session; warm refers to host/file-cache warmup, not Session.run reuse.",
+      "iterations": 11,
+      "median_process_ns": 1036957,
+      "p95_process_ns": 1335400,
+      "raw_process_ns": [
+        1335400,
+        1191274,
+        1036957,
+        963165,
+        1064588,
+        1083154,
+        900281,
+        812150,
+        902770,
+        1161534,
+        859617
+      ],
+      "warmup_processes": 3
+    }
+  },
+  "direct_session_benchmarks": {
+    "command": "blood bench src/benchmarks.blood --samples 9 --warmup-ms 100 --min-ms 100 --json",
+    "matmul_gflop_per_sec_from_median": {
+      "bloodrt.bench_matmul_32x64x32": 0.5835810369945333,
+      "bloodrt.bench_matmul_64x128x64": 0.6520201287685283,
+      "bloodrt.bench_matmul_8x8x8": 0.6142748055157118
+    },
+    "min_ms": 100,
+    "peak_live_tensor_bytes_interpretation": "Benchmark checksum is Session.peak_live_tensor_bytes, which counts tracked tensor buffers but excludes caller-owned output copies and process metadata.",
+    "raw_blood_bench_json": {
+      "benchmarks": [
+        {
+          "batch_ns": [
+            11872765,
+            11654120,
+            14374367,
+            16740702,
+            11605751,
+            15900378,
+            20022144,
+            14732557,
+            11503006
+          ],
+          "bytes_per_iter": 20480,
+          "checksum": 20480,
+          "hw": null,
+          "mb_per_sec": 91.18453703039584,
+          "name": "bloodrt.bench_matmul_32x64x32",
+          "peak_rss_bytes": 2371584,
+          "rss_bytes": 2371584,
+          "stats": {
+            "allocs_per_iter": 10.0,
+            "buffer_copies_per_iter": 0.0,
+            "heap_bytes_per_iter": 17105.0,
+            "iters_per_sample": 64,
+            "max_ns_per_iter": 312846.0,
+            "mean_ns_per_iter": 222926.71875,
+            "median_ns_per_iter": 224599.484375,
+            "min_ns_per_iter": 179734.46875,
+            "p95_ns_per_iter": 312846.0,
+            "samples": 9,
+            "total_iters": 576,
+            "total_ns": 128405790
+          }
+        },
+        {
+          "batch_ns": [
+            30737915,
+            13756662,
+            12749968,
+            12932824,
+            12285179,
+            14390089,
+            12597153,
+            12865566,
+            12312351
+          ],
+          "bytes_per_iter": 81920,
+          "checksum": 81920,
+          "hw": null,
+          "mb_per_sec": 50.939072560041275,
+          "name": "bloodrt.bench_matmul_64x128x64",
+          "peak_rss_bytes": 2469888,
+          "rss_bytes": 2469888,
+          "stats": {
+            "allocs_per_iter": 10.0,
+            "buffer_copies_per_iter": 0.0,
+            "heap_bytes_per_iter": 66257.0,
+            "iters_per_sample": 8,
+            "max_ns_per_iter": 3842239.375,
+            "mean_ns_per_iter": 1869829.263888889,
+            "median_ns_per_iter": 1608195.75,
+            "min_ns_per_iter": 1535647.375,
+            "p95_ns_per_iter": 3842239.375,
+            "samples": 9,
+            "total_iters": 72,
+            "total_ns": 134627707
+          }
+        },
+        {
+          "batch_ns": [
+            12698682,
+            13452096,
+            14200641,
+            14542295,
+            13406816,
+            13656116,
+            13358905,
+            15091849,
+            13746003
+          ],
+          "bytes_per_iter": 768,
+          "checksum": 768,
+          "hw": null,
+          "mb_per_sec": 460.70610413678384,
+          "name": "bloodrt.bench_matmul_8x8x8",
+          "peak_rss_bytes": 2334720,
+          "rss_bytes": 2334720,
+          "stats": {
+            "allocs_per_iter": 10.0,
+            "buffer_copies_per_iter": 0.0,
+            "heap_bytes_per_iter": 1489.0,
+            "iters_per_sample": 8192,
+            "max_ns_per_iter": 1842.2667236328125,
+            "mean_ns_per_iter": 1683.9383002387153,
+            "median_ns_per_iter": 1667.00634765625,
+            "min_ns_per_iter": 1550.132080078125,
+            "p95_ns_per_iter": 1842.2667236328125,
+            "samples": 9,
+            "total_iters": 73728,
+            "total_ns": 124153403
+          }
+        },
+        {
+          "batch_ns": [
+            13747125,
+            11516416,
+            12910727,
+            11843104,
+            12633993,
+            12006572,
+            12114929,
+            14055667,
+            12668475
+          ],
+          "bytes_per_iter": 104,
+          "checksum": 104,
+          "hw": null,
+          "mb_per_sec": 33.717289537836535,
+          "name": "bloodrt.bench_mlp_model_to_session",
+          "peak_rss_bytes": 2338816,
+          "rss_bytes": 2338816,
+          "stats": {
+            "allocs_per_iter": 134.0,
+            "buffer_copies_per_iter": 23.0,
+            "heap_bytes_per_iter": 17328.0,
+            "iters_per_sample": 4096,
+            "max_ns_per_iter": 3431.559326171875,
+            "mean_ns_per_iter": 3078.8033854166665,
+            "median_ns_per_iter": 3084.470947265625,
+            "min_ns_per_iter": 2811.625,
+            "p95_ns_per_iter": 3431.559326171875,
+            "samples": 9,
+            "total_iters": 36864,
+            "total_ns": 113497008
+          }
+        },
+        {
+          "batch_ns": [
+            26821671,
+            32153893,
+            22168993,
+            22351297,
+            22938112,
+            22808671,
+            23274121,
+            22283801,
+            24145043
+          ],
+          "bytes_per_iter": 20,
+          "checksum": 188,
+          "hw": null,
+          "mb_per_sec": 28.57079083056182,
+          "name": "bloodrt.bench_mlp_warm_session",
+          "peak_rss_bytes": 2342912,
+          "rss_bytes": 2342912,
+          "stats": {
+            "allocs_per_iter": 25.0,
+            "buffer_copies_per_iter": 0.0,
+            "heap_bytes_per_iter": 2505.0,
+            "iters_per_sample": 32768,
+            "max_ns_per_iter": 981.2589416503906,
+            "mean_ns_per_iter": 742.4099460177952,
+            "median_ns_per_iter": 700.015625,
+            "min_ns_per_iter": 676.5439758300781,
+            "p95_ns_per_iter": 981.2589416503906,
+            "samples": 9,
+            "total_iters": 294912,
+            "total_ns": 218945602
+          }
+        }
+      ],
+      "ok": true
+    },
+    "samples": 9,
+    "warmup_ms": 100
+  },
+  "metadata": {
+    "BLOOD_THREADS": "unset",
+    "blood_build_command": "blood build bloodrt.main -o BLOODRT_EXECUTABLE",
+    "blood_build_flags": "no explicit mode or optimization flags; compiler defaults",
+    "blood_c_compiler": "toolchain default",
+    "blood_toolchain": "blood 0.0.28 (#de7e0ab5, store vintage #b6a0044a)",
+    "bloodrt_binary_sha256": "e5fbc18a622d37d55136bc1452fb2ea4edf1b694edcacbf4c004ba5cea38e90b",
+    "captured_at_utc": "2026-12-31T19:06:01.222942+00:00",
+    "cli_child_peak_rss_bytes_high_water": 54587392,
+    "cli_child_peak_rss_scope": "RUSAGE_CHILDREN high-water after CLI samples and blood --version, before Blood bench compilation; not per-command RSS",
+    "cpu_architecture": "x86_64",
+    "cpu_description": "Intel(R) Core(TM) Ultra 7 355",
+    "logical_cpu_count": 8,
+    "onnx_model_builder": "onnx==1.18.0",
+    "oracle": "onnxruntime==1.18.1 CPU provider, pinned but not invoked for timings",
+    "os": "Linux-6.18.33.2-microsoft-standard-WSL2-x86_64-with-glibc2.42",
+    "runtime_execution": "single-threaded reference CPU kernels"
+  },
+  "model_descriptors": {
+    "matmul_32x64x32": {
+      "dtype": "float32",
+      "initializer_shapes": {
+        "B": [
+          64,
+          32
+        ]
+      },
+      "input_shapes": {
+        "A": [
+          32,
+          64
+        ]
+      },
+      "output_shapes": {
+        "Y": [
+          32,
+          32
+        ]
+      }
+    },
+    "matmul_64x128x64": {
+      "dtype": "float32",
+      "initializer_shapes": {
+        "B": [
+          128,
+          64
+        ]
+      },
+      "input_shapes": {
+        "A": [
+          64,
+          128
+        ]
+      },
+      "output_shapes": {
+        "Y": [
+          64,
+          64
+        ]
+      }
+    },
+    "matmul_8x8x8": {
+      "dtype": "float32",
+      "initializer_shapes": {
+        "B": [
+          8,
+          8
+        ]
+      },
+      "input_shapes": {
+        "A": [
+          8,
+          8
+        ]
+      },
+      "output_shapes": {
+        "Y": [
+          8,
+          8
+        ]
+      }
+    },
+    "mlp_1x3_to_1x2": {
+      "dtype": "float32",
+      "initializer_shapes": {
+        "B1": [
+          4
+        ],
+        "B2": [
+          2
+        ],
+        "W1": [
+          3,
+          4
+        ],
+        "W2": [
+          4,
+          2
+        ]
+      },
+      "input_shapes": {
+        "X": [
+          1,
+          3
+        ]
+      },
+      "operators": [
+        "MatMul",
+        "Add",
+        "Relu",
+        "MatMul",
+        "Add",
+        "Softmax"
+      ],
+      "output_shapes": {
+        "Y": [
+          1,
+          2
+        ]
+      }
+    }
+  },
+  "model_hashes": {
+    "m2_linear.onnx": {
+      "bytes": 231,
+      "sha256": "8bd21e4cae9384870b3168569bb6d018d8d599945bea2e06cf5195a01504df9c",
+      "used_for": "CLI inspect and cold end-to-end run"
+    },
+    "matmul_32x64x32": {
+      "bytes": 8340,
+      "sha256": "db4f28cf5252a2acfce42a4dd098bfc240236eec21b9339433fc774c81f36388",
+      "used_for": "equivalent ONNX descriptor hash; direct Blood session benchmarks construct ModelInfo in src/benchmarks.blood"
+    },
+    "matmul_64x128x64": {
+      "bytes": 32922,
+      "sha256": "ff600f905ac3384ea487782f2841e82d080887eb316c74de3eba86fe5f1a22ce",
+      "used_for": "equivalent ONNX descriptor hash; direct Blood session benchmarks construct ModelInfo in src/benchmarks.blood"
+    },
+    "matmul_8x8x8": {
+      "bytes": 401,
+      "sha256": "2c9536657b5568c17ad2423094695528f160eb07d8d377ee714e9d0091298d3e",
+      "used_for": "equivalent ONNX descriptor hash; direct Blood session benchmarks construct ModelInfo in src/benchmarks.blood"
+    },
+    "mlp_1x3_to_1x2": {
+      "bytes": 423,
+      "sha256": "f762befdae7ff1c4dda66e66eece1a012cc388090408aeb58aa5ef1972f8814e",
+      "used_for": "equivalent ONNX descriptor hash; direct Blood session benchmarks construct ModelInfo in src/benchmarks.blood"
+    }
+  },
+  "schema_version": 1
+}

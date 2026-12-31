@@ -1,0 +1,1531 @@
+namespace bloodrt
+
+@derive(Eq, Show)
+pub enum OnnxError {
+    Wire { error: proto.Error }
+    Tensor { error: TensorError }
+    InvalidModel { at: u64, reason: str }
+    InvalidInput { name: str, reason: str }
+    UnsupportedVersion { component: str, version: i64 }
+    UnsupportedFeature { feature: str }
+    UnsupportedOperator { domain: str, op_type: str, version: i64 }
+    UnsupportedType { op_type: str }
+    InvalidShape { node: str, reason: str }
+    GraphCycle { node: str }
+    ResourceLimit { resource: str, limit: u64 }
+}
+
+@derive(Copy)
+pub struct ModelLimits {
+    pub wire: WireLimits
+    pub max_nodes: u64
+    pub max_values: u64
+    pub max_rank: u64
+    pub max_tensor_bytes: u64
+    pub max_live_tensor_bytes: u64
+}
+
+pub fn ModelLimits.mvp() -> ModelLimits {
+    ModelLimits {
+        wire: WireLimits.mvp(),
+        max_nodes: 10_000,
+        max_values: 10_000,
+        max_rank: 8,
+        max_tensor_bytes: 134_217_728,
+        max_live_tensor_bytes: 268_435_456,
+    }
+}
+
+@derive(Eq, Show)
+pub struct TensorSpec {
+    pub name: str
+    pub dtype: DType
+    pub shape: Vec<u64>
+}
+
+@derive(Eq, Show)
+pub struct InitializerInfo {
+    pub spec: TensorSpec
+    pub byte_len: u64
+    pub float_values: Vec<f32>
+    pub int64_values: Vec<i64>
+}
+
+@derive(Copy, Eq, Show)
+pub enum AttributeKind {
+    Float
+    Int
+    Ints
+    Tensor
+}
+
+@derive(Eq, Show)
+pub struct AttributeInfo {
+    pub name: str
+    pub kind: AttributeKind
+    pub float_value: f32
+    pub int_value: i64
+    pub ints: Vec<i64>
+    pub tensor: Option<InitializerInfo>
+}
+
+@derive(Eq, Show)
+pub struct NodeInfo {
+    pub name: str
+    pub domain: str
+    pub op_type: str
+    pub inputs: Vec<str>
+    pub outputs: Vec<str>
+    pub attributes: Vec<AttributeInfo>
+}
+
+@derive(Eq, Show)
+pub struct MetadataProperty {
+    pub key: str
+    pub value: str
+}
+
+@derive(Eq, Show)
+pub struct ModelInfo {
+    pub ir_version: i64
+    pub producer_name: str
+    pub producer_version: str
+    pub domain: str
+    pub model_version: i64
+    pub opset_domain: str
+    pub opset_version: i64
+    pub graph_name: str
+    pub inputs: Vec<TensorSpec>
+    pub outputs: Vec<TensorSpec>
+    pub value_info: Vec<TensorSpec>
+    pub nodes: Vec<NodeInfo>
+    pub initializers: Vec<InitializerInfo>
+    pub metadata_props: Vec<MetadataProperty>
+    pub decoded_fields: u64
+}
+
+@derive(Eq, Show)
+priv struct TensorTypeInfo {
+    dtype: DType
+    shape: Vec<u64>
+}
+
+priv struct GraphInfo {
+    name: str
+    inputs: Vec<TensorSpec>
+    outputs: Vec<TensorSpec>
+    value_info: Vec<TensorSpec>
+    nodes: Vec<NodeInfo>
+    initializers: Vec<InitializerInfo>
+}
+
+priv struct OpsetInfo {
+    domain: str
+    version: i64
+}
+
+priv fn model_reader(data: [u8], limits: ModelLimits) -> WireReader fails { OnnxError } {
+    try {
+        WireReader.new(data, limits.wire)?
+    } catch {
+        error => fail .Wire { error: error }
+    }
+}
+
+priv fn model_next(mut reader: WireReader, data: [u8], mut budget: WireBudget) -> Option<proto.Field> fails { OnnxError } {
+    try {
+        WireReader.next(mut reader, data, mut budget)?
+    } catch {
+        error => fail .Wire { error: error }
+    }
+}
+
+priv fn model_child(reader: WireReader, data: [u8], field: proto.Field) -> WireReader fails { OnnxError } {
+    try {
+        WireReader.child(reader, data, field)?
+    } catch {
+        error => fail .Wire { error: error }
+    }
+}
+
+priv fn model_string(reader: WireReader, data: [u8], field: proto.Field) -> str fails { OnnxError } {
+    try {
+        WireReader.string(reader, data, field)?
+    } catch {
+        error => fail .Wire { error: error }
+    }
+}
+
+priv fn model_bytes(reader: WireReader, data: [u8], field: proto.Field) -> [u8] fails { OnnxError } {
+    try {
+        WireReader.bytes_view(reader, data, field)?
+    } catch {
+        error => fail .Wire { error: error }
+    }
+}
+
+priv fn model_int64(reader: WireReader, data: [u8], field: proto.Field) -> i64 fails { OnnxError } {
+    try {
+        WireReader.int64(reader, data, field)?
+    } catch {
+        error => fail .Wire { error: error }
+    }
+}
+
+priv fn model_int32(reader: WireReader, data: [u8], field: proto.Field) -> i32 fails { OnnxError } {
+    try {
+        WireReader.int32(reader, data, field)?
+    } catch {
+        error => fail .Wire { error: error }
+    }
+}
+
+priv fn model_float(reader: WireReader, data: [u8], field: proto.Field) -> f32 fails { OnnxError } {
+    try {
+        WireReader.float(reader, data, field)?
+    } catch {
+        error => fail .Wire { error: error }
+    }
+}
+
+priv fn model_repeated_int64(reader: WireReader, data: [u8], field: proto.Field, mut out: Vec<i64>) fails { OnnxError } {
+    try {
+        WireReader.read_repeated_int64(reader, data, field, mut out)?
+    } catch {
+        error => fail .Wire { error: error }
+    }
+}
+
+priv fn tensor_bytes(dtype: DType, shape: [u64], limits: ModelLimits) -> u64 fails { OnnxError } {
+    let byte_len = try {
+        tensor_byte_len(dtype, shape, limits.max_rank)?
+    } catch {
+        error => fail .Tensor { error: error }
+    }
+    if byte_len > limits.max_tensor_bytes {
+        fail .ResourceLimit { resource: "tensor bytes", limit: limits.max_tensor_bytes }
+    }
+    byte_len
+}
+
+priv fn invalid_model(at: u64, reason: str) -> OnnxError {
+    .InvalidModel { at: at, reason: reason.clone() }
+}
+
+priv fn dtype_from_onnx(value: i32) -> DType fails { OnnxError } {
+    if value == 1 { return .Float32 }
+    if value == 7 { return .Int64 }
+    fail .UnsupportedFeature { feature: "tensor data type" }
+}
+
+pub fn inspect_model(data: [u8], limits: ModelLimits) -> ModelInfo fails { OnnxError } {
+    let reader = model_reader(data, limits)?
+    let budget = WireBudget.new(limits.wire)
+    parse_model(mut reader, data, mut budget, limits)?
+}
+
+priv fn parse_model(mut reader: WireReader, data: [u8], mut budget: WireBudget, limits: ModelLimits) -> ModelInfo fails { OnnxError } {
+    let ir_version: Option<i64> = .None
+    let producer_name: str = ""
+    let producer_version: str = ""
+    let domain: str = ""
+    let model_version: i64 = 0
+    let graph: Option<GraphInfo> = .None
+    let opsets: Vec<OpsetInfo> = []
+    let metadata_props: Vec<MetadataProperty> = []
+    let seen_producer_name = false
+    let seen_producer_version = false
+    let seen_domain = false
+    let seen_model_version = false
+
+    while model_next(mut reader, data, mut budget)? is .Some(field) {
+        match field.number() {
+            1 => {
+                if ir_version is .Some(_) { fail invalid_model(field.end(), "duplicate ir_version") }
+                ir_version = .Some(model_int64(reader, data, field)?)
+            }
+            2 => {
+                if seen_producer_name { fail invalid_model(field.end(), "duplicate producer_name") }
+                seen_producer_name = true
+                producer_name = model_string(reader, data, field)?
+            }
+            3 => {
+                if seen_producer_version { fail invalid_model(field.end(), "duplicate producer_version") }
+                seen_producer_version = true
+                producer_version = model_string(reader, data, field)?
+            }
+            4 => {
+                if seen_domain { fail invalid_model(field.end(), "duplicate model domain") }
+                seen_domain = true
+                domain = model_string(reader, data, field)?
+            }
+            5 => {
+                if seen_model_version { fail invalid_model(field.end(), "duplicate model_version") }
+                seen_model_version = true
+                model_version = model_int64(reader, data, field)?
+            }
+            7 => {
+                if graph is .Some(_) { fail invalid_model(field.end(), "duplicate graph") }
+                let child = model_child(reader, data, field)?
+                graph = .Some(parse_graph(mut child, data, mut budget, limits)?)
+            }
+            8 => {
+                if opsets.len() >= limits.max_values {
+                    fail .ResourceLimit { resource: "opset imports", limit: limits.max_values }
+                }
+                let child = model_child(reader, data, field)?
+                opsets.push(parse_opset(mut child, data, mut budget)?)
+            }
+            14 => {
+                if metadata_props.len() >= limits.max_values {
+                    fail .ResourceLimit { resource: "metadata properties", limit: limits.max_values }
+                }
+                let child = model_child(reader, data, field)?
+                let property = parse_metadata_property(mut child, data, mut budget)?
+                for existing in metadata_props {
+                    if existing.key == property.key {
+                        fail invalid_model(field.end(), "duplicate metadata key")
+                    }
+                }
+                metadata_props.push(property)
+            }
+            20 => fail .UnsupportedFeature { feature: "training information" },
+            _ => (),
+        }
+    }
+
+    let .Some(ir_version) = ir_version else {
+        fail invalid_model(0, "missing ir_version")
+    }
+    if ir_version != 7 {
+        fail .UnsupportedVersion { component: "IR", version: ir_version }
+    }
+    let .Some(graph) = graph else {
+        fail invalid_model(0, "missing graph")
+    }
+    if opsets.len() != 1 {
+        fail invalid_model(0, "expected one operator-set import")
+    }
+    let .Some(opset) = opsets.get_cloned(0) else {
+        fail invalid_model(0, "missing operator-set import")
+    }
+    if opset.domain != "" && opset.domain != "ai.onnx" {
+        fail .UnsupportedFeature { feature: "custom operator domain" }
+    }
+    if opset.version != 13 {
+        fail .UnsupportedVersion { component: "opset", version: opset.version }
+    }
+
+    ModelInfo {
+        ir_version: ir_version,
+        producer_name: producer_name,
+        producer_version: producer_version,
+        domain: domain,
+        model_version: model_version,
+        opset_domain: opset.domain,
+        opset_version: opset.version,
+        graph_name: graph.name,
+        inputs: graph.inputs,
+        outputs: graph.outputs,
+        value_info: graph.value_info,
+        nodes: graph.nodes,
+        initializers: graph.initializers,
+        metadata_props: metadata_props,
+        decoded_fields: WireBudget.total_fields(budget),
+    }
+}
+
+priv fn parse_opset(mut reader: WireReader, data: [u8], mut budget: WireBudget) -> OpsetInfo fails { OnnxError } {
+    let domain: str = ""
+    let version: Option<i64> = .None
+    let seen_domain = false
+    while model_next(mut reader, data, mut budget)? is .Some(field) {
+        match field.number() {
+            1 => {
+                if seen_domain { fail invalid_model(field.end(), "duplicate opset domain") }
+                seen_domain = true
+                domain = model_string(reader, data, field)?
+            }
+            2 => {
+                if version is .Some(_) { fail invalid_model(field.end(), "duplicate opset version") }
+                version = .Some(model_int64(reader, data, field)?)
+            }
+            _ => (),
+        }
+    }
+    let .Some(version) = version else { fail invalid_model(0, "missing opset version") }
+    OpsetInfo { domain: domain, version: version }
+}
+
+priv fn parse_metadata_property(mut reader: WireReader, data: [u8], mut budget: WireBudget) -> MetadataProperty fails { OnnxError } {
+    let key: str = ""
+    let value: str = ""
+    let seen_key = false
+    let seen_value = false
+    while model_next(mut reader, data, mut budget)? is .Some(field) {
+        match field.number() {
+            1 => {
+                if seen_key { fail invalid_model(field.end(), "duplicate metadata key field") }
+                seen_key = true
+                key = model_string(reader, data, field)?
+            }
+            2 => {
+                if seen_value { fail invalid_model(field.end(), "duplicate metadata value field") }
+                seen_value = true
+                value = model_string(reader, data, field)?
+            }
+            _ => (),
+        }
+    }
+    if !seen_key || !seen_value {
+        fail invalid_model(0, "metadata property requires key and value")
+    }
+    MetadataProperty { key: key, value: value }
+}
+
+priv fn parse_graph(mut reader: WireReader, data: [u8], mut budget: WireBudget, limits: ModelLimits) -> GraphInfo fails { OnnxError } {
+    let name: str = ""
+    let nodes: Vec<NodeInfo> = []
+    let inputs: Vec<TensorSpec> = []
+    let outputs: Vec<TensorSpec> = []
+    let value_info: Vec<TensorSpec> = []
+    let initializers: Vec<InitializerInfo> = []
+    let seen_name = false
+    let value_info_count: u64 = 0
+
+    while model_next(mut reader, data, mut budget)? is .Some(field) {
+        match field.number() {
+            1 => {
+                if nodes.len() >= limits.max_nodes {
+                    fail .ResourceLimit { resource: "nodes", limit: limits.max_nodes }
+                }
+                let child = model_child(reader, data, field)?
+                nodes.push(parse_node(mut child, data, mut budget, limits)?)
+            }
+            2 => {
+                if seen_name { fail invalid_model(field.end(), "duplicate graph name") }
+                seen_name = true
+                name = model_string(reader, data, field)?
+            }
+            5 => {
+                if initializers.len() >= limits.max_values {
+                    fail .ResourceLimit { resource: "initializers", limit: limits.max_values }
+                }
+                let child = model_child(reader, data, field)?
+                initializers.push(parse_initializer(mut child, data, mut budget, limits, true)?)
+            }
+            11 => {
+                if inputs.len() >= limits.max_values {
+                    fail .ResourceLimit { resource: "graph inputs", limit: limits.max_values }
+                }
+                let child = model_child(reader, data, field)?
+                inputs.push(parse_value_info(mut child, data, mut budget, limits)?)
+            }
+            12 => {
+                if outputs.len() >= limits.max_values {
+                    fail .ResourceLimit { resource: "graph outputs", limit: limits.max_values }
+                }
+                let child = model_child(reader, data, field)?
+                outputs.push(parse_value_info(mut child, data, mut budget, limits)?)
+            }
+            13 => {
+                if value_info_count >= limits.max_values {
+                    fail .ResourceLimit { resource: "value info", limit: limits.max_values }
+                }
+                value_info_count += 1
+                let child = model_child(reader, data, field)?
+                value_info.push(parse_value_info(mut child, data, mut budget, limits)?)
+            }
+            14 => fail .UnsupportedFeature { feature: "quantization annotations" },
+            15 => fail .UnsupportedFeature { feature: "sparse initializers" },
+            _ => (),
+        }
+    }
+
+    GraphInfo {
+        name: name,
+        inputs: inputs,
+        outputs: outputs,
+        value_info: value_info,
+        nodes: nodes,
+        initializers: initializers,
+    }
+}
+
+priv fn parse_node(mut reader: WireReader, data: [u8], mut budget: WireBudget, limits: ModelLimits) -> NodeInfo fails { OnnxError } {
+    let name: str = ""
+    let domain: str = ""
+    let op_type: Option<str> = .None
+    let inputs: Vec<str> = []
+    let outputs: Vec<str> = []
+    let attributes: Vec<AttributeInfo> = []
+    let seen_name = false
+    let seen_domain = false
+
+    while model_next(mut reader, data, mut budget)? is .Some(field) {
+        match field.number() {
+            1 => {
+                if inputs.len() >= limits.max_values {
+                    fail .ResourceLimit { resource: "node inputs", limit: limits.max_values }
+                }
+                inputs.push(model_string(reader, data, field)?)
+            }
+            2 => {
+                if outputs.len() >= limits.max_values {
+                    fail .ResourceLimit { resource: "node outputs", limit: limits.max_values }
+                }
+                outputs.push(model_string(reader, data, field)?)
+            }
+            3 => {
+                if seen_name { fail invalid_model(field.end(), "duplicate node name") }
+                seen_name = true
+                name = model_string(reader, data, field)?
+            }
+            4 => {
+                if op_type is .Some(_) { fail invalid_model(field.end(), "duplicate node operator") }
+                op_type = .Some(model_string(reader, data, field)?)
+            }
+            5 => {
+                if attributes.len() >= limits.max_values {
+                    fail .ResourceLimit { resource: "node attributes", limit: limits.max_values }
+                }
+                let child = model_child(reader, data, field)?
+                attributes.push(parse_attribute(mut child, data, mut budget, limits)?)
+            }
+            7 => {
+                if seen_domain { fail invalid_model(field.end(), "duplicate node domain") }
+                seen_domain = true
+                domain = model_string(reader, data, field)?
+            }
+            _ => (),
+        }
+    }
+    if domain != "" && domain != "ai.onnx" {
+        fail .UnsupportedFeature { feature: "custom operator domain" }
+    }
+    let .Some(op_type) = op_type else { fail invalid_model(0, "node missing op_type") }
+    NodeInfo { name: name, domain: domain, op_type: op_type, inputs: inputs, outputs: outputs, attributes: attributes }
+}
+
+priv fn parse_value_info(mut reader: WireReader, data: [u8], mut budget: WireBudget, limits: ModelLimits) -> TensorSpec fails { OnnxError } {
+    let name: Option<str> = .None
+    let tensor_type: Option<TensorTypeInfo> = .None
+    while model_next(mut reader, data, mut budget)? is .Some(field) {
+        match field.number() {
+            1 => {
+                if name is .Some(_) { fail invalid_model(field.end(), "duplicate value name") }
+                name = .Some(model_string(reader, data, field)?)
+            }
+            2 => {
+                if tensor_type is .Some(_) { fail invalid_model(field.end(), "duplicate value type") }
+                let child = model_child(reader, data, field)?
+                tensor_type = .Some(parse_type(mut child, data, mut budget, limits)?)
+            }
+            _ => (),
+        }
+    }
+    let .Some(name) = name else { fail invalid_model(0, "value info missing name") }
+    let .Some(tensor_type) = tensor_type else { fail invalid_model(0, "value info missing type") }
+    let _ = tensor_bytes(tensor_type.dtype, tensor_type.shape, limits)?
+    TensorSpec { name: name, dtype: tensor_type.dtype, shape: tensor_type.shape }
+}
+
+priv fn parse_type(mut reader: WireReader, data: [u8], mut budget: WireBudget, limits: ModelLimits) -> TensorTypeInfo fails { OnnxError } {
+    let tensor_type: Option<TensorTypeInfo> = .None
+    while model_next(mut reader, data, mut budget)? is .Some(field) {
+        match field.number() {
+            1 => {
+                if tensor_type is .Some(_) { fail invalid_model(field.end(), "multiple type alternatives") }
+                let child = model_child(reader, data, field)?
+                tensor_type = .Some(parse_tensor_type(mut child, data, mut budget, limits)?)
+            }
+            4 | 5 => fail .UnsupportedFeature { feature: "non-tensor value types" },
+            _ => (),
+        }
+    }
+    let .Some(tensor_type) = tensor_type else { fail .UnsupportedFeature { feature: "missing tensor type" } }
+    tensor_type
+}
+
+priv fn parse_tensor_type(mut reader: WireReader, data: [u8], mut budget: WireBudget, limits: ModelLimits) -> TensorTypeInfo fails { OnnxError } {
+    let dtype: Option<DType> = .None
+    let shape: Option<Vec<u64>> = .None
+    while model_next(mut reader, data, mut budget)? is .Some(field) {
+        match field.number() {
+            1 => {
+                if dtype is .Some(_) { fail invalid_model(field.end(), "duplicate tensor element type") }
+                dtype = .Some(dtype_from_onnx(model_int32(reader, data, field)?)?)
+            }
+            2 => {
+                if shape is .Some(_) { fail invalid_model(field.end(), "duplicate tensor shape") }
+                let child = model_child(reader, data, field)?
+                shape = .Some(parse_shape(mut child, data, mut budget, limits)?)
+            }
+            _ => (),
+        }
+    }
+    let .Some(dtype) = dtype else { fail invalid_model(0, "tensor type missing element type") }
+    let .Some(shape) = shape else { fail .UnsupportedFeature { feature: "unknown tensor shape" } }
+    TensorTypeInfo { dtype: dtype, shape: shape }
+}
+
+priv fn parse_shape(mut reader: WireReader, data: [u8], mut budget: WireBudget, limits: ModelLimits) -> Vec<u64> fails { OnnxError } {
+    let dims: Vec<u64> = []
+    while model_next(mut reader, data, mut budget)? is .Some(field) {
+        if field.number() == 1 {
+            if dims.len() >= limits.max_rank {
+                fail .ResourceLimit { resource: "tensor rank", limit: limits.max_rank }
+            }
+            let child = model_child(reader, data, field)?
+            dims.push(parse_dimension(mut child, data, mut budget)?)
+        }
+    }
+    dims
+}
+
+priv fn parse_dimension(mut reader: WireReader, data: [u8], mut budget: WireBudget) -> u64 fails { OnnxError } {
+    let dim_value: Option<i64> = .None
+    let has_symbolic = false
+    while model_next(mut reader, data, mut budget)? is .Some(field) {
+        match field.number() {
+            1 => {
+                if dim_value is .Some(_) || has_symbolic {
+                    fail invalid_model(field.end(), "multiple dimension alternatives")
+                }
+                dim_value = .Some(model_int64(reader, data, field)?)
+            }
+            2 => {
+                if dim_value is .Some(_) || has_symbolic {
+                    fail invalid_model(field.end(), "multiple dimension alternatives")
+                }
+                has_symbolic = true
+            }
+            _ => (),
+        }
+    }
+    if has_symbolic { fail .UnsupportedFeature { feature: "symbolic dimensions" } }
+    let .Some(value) = dim_value else { fail .UnsupportedFeature { feature: "unknown dimension" } }
+    if value < 0 { fail invalid_model(0, "negative dimension") }
+    value.to_u64()
+}
+
+priv fn parse_initializer(mut reader: WireReader, data: [u8], mut budget: WireBudget, limits: ModelLimits, require_name: bool) -> InitializerInfo fails { OnnxError } {
+    let dims: Vec<i64> = []
+    let dtype: Option<i32> = .None
+    let name: Option<str> = .None
+    let raw_present = false
+    let raw_len: u64 = 0
+    let raw_payload: [u8] = []
+
+    let float_data_present = false
+    let float_data_count: u64 = 0
+    let float_values: Vec<f32> = []
+    let int64_data_present = false
+    let int64_data_count: u64 = 0
+    let int64_values: Vec<i64> = []
+    let data_location: Option<i32> = .None
+
+    while model_next(mut reader, data, mut budget)? is .Some(field) {
+        match field.number() {
+            1 => {
+                if field.wire() == .LengthDelimited {
+                    let packed = model_bytes(reader, data, field)?
+                    if packed.len() > limits.max_rank * 10 {
+                        fail .ResourceLimit { resource: "tensor rank", limit: limits.max_rank }
+                    }
+                } else if field.wire() == .Varint && dims.len() >= limits.max_rank {
+                    fail .ResourceLimit { resource: "tensor rank", limit: limits.max_rank }
+                }
+                model_repeated_int64(reader, data, field, mut dims)?
+                if dims.len() > limits.max_rank {
+                    fail .ResourceLimit { resource: "tensor rank", limit: limits.max_rank }
+                }
+            }
+            2 => {
+                if dtype is .Some(_) { fail invalid_model(field.end(), "duplicate tensor data type") }
+                dtype = .Some(model_int32(reader, data, field)?)
+            }
+            3 => fail .UnsupportedFeature { feature: "tensor segments" },
+            4 => {
+                float_data_present = true
+                let count = repeated_float_count(reader, data, field, limits.max_tensor_bytes / 4)?
+                if count > limits.max_tensor_bytes / 4 - float_data_count {
+                    fail .ResourceLimit { resource: "typed tensor values", limit: limits.max_tensor_bytes / 4 }
+                }
+                model_repeated_float(reader, data, field, mut float_values)?
+                float_data_count += count
+            }
+            5 => fail .UnsupportedFeature { feature: "int32 tensor data" },
+            6 => fail .UnsupportedFeature { feature: "string tensor data" },
+            7 => {
+                int64_data_present = true
+                let count = repeated_int64_count(reader, data, field, limits.max_tensor_bytes / 8)?
+                if count > limits.max_tensor_bytes / 8 - int64_data_count {
+                    fail .ResourceLimit { resource: "typed tensor values", limit: limits.max_tensor_bytes / 8 }
+                }
+                int64_data_count += count
+                model_repeated_int64(reader, data, field, mut int64_values)?
+            }
+            8 => {
+                if name is .Some(_) { fail invalid_model(field.end(), "duplicate initializer name") }
+                name = .Some(model_string(reader, data, field)?)
+            }
+            9 => {
+                if raw_present { fail invalid_model(field.end(), "duplicate raw_data") }
+                raw_present = true
+                raw_payload = model_bytes(reader, data, field)?
+                raw_len = raw_payload.len()
+            }
+            10 => fail .UnsupportedFeature { feature: "double tensor data" },
+            11 => fail .UnsupportedFeature { feature: "uint tensor data" },
+            13 => fail .UnsupportedFeature { feature: "external tensor data" },
+            14 => {
+                if data_location is .Some(_) { fail invalid_model(field.end(), "duplicate tensor data location") }
+                data_location = .Some(model_int32(reader, data, field)?)
+            }
+            _ => (),
+        }
+    }
+
+    let tensor_name: str = if name is .Some(value) { value } else { "" }
+    if require_name && tensor_name.is_empty() { fail invalid_model(0, "initializer missing name") }
+    let .Some(dtype_code) = dtype else { fail invalid_model(0, "initializer missing data type") }
+    let dtype = dtype_from_onnx(dtype_code)?
+    let location: i32 = match data_location {
+        .None => 0,
+        .Some(value) => value,
+    }
+    if location != 0 {
+    }
+
+    let shape: Vec<u64> = []
+    for dim in dims {
+        if dim < 0 { fail invalid_model(0, "negative initializer dimension") }
+        shape.push(dim.to_u64())
+    }
+    let byte_len = tensor_bytes(dtype, shape, limits)?
+    let element_count = if dtype == .Float32 { byte_len / 4 } else { byte_len / 8 }
+
+    if raw_present {
+        if float_data_present || int64_data_present {
+            fail invalid_model(0, "conflicting initializer data representations")
+        }
+        if raw_len != byte_len {
+            fail invalid_model(0, "raw_data byte length does not match tensor shape")
+        }
+    } else if dtype == .Float32 {
+        if int64_data_present || (float_data_present && float_data_count != element_count) {
+            fail invalid_model(0, "float_data does not match tensor shape and type")
+        }
+        if !float_data_present && element_count != 0 {
+            fail invalid_model(0, "initializer has no tensor data")
+        }
+    } else {
+        if float_data_present || (int64_data_present && int64_data_count != element_count) {
+            fail invalid_model(0, "int64_data does not match tensor shape and type")
+        }
+        if !int64_data_present && element_count != 0 {
+            fail invalid_model(0, "initializer has no tensor data")
+        }
+    }
+
+    if dtype == .Int64 && raw_present {
+        for i in 0..element_count {
+            int64_values.push(std.bytes.load_i64_le(raw_payload, i * 8))
+        }
+    }
+    if dtype == .Float32 && raw_present {
+        for i in 0..element_count {
+            float_values.push(std.f32.from_bits(std.bytes.load_u32_le(raw_payload, i * 4)))
+        }
+    }
+    InitializerInfo {
+        spec: TensorSpec { name: tensor_name, dtype: dtype, shape: shape },
+        byte_len: byte_len,
+        float_values: float_values,
+        int64_values: int64_values,
+    }
+}
+
+priv fn parse_attribute(mut reader: WireReader, data: [u8], mut budget: WireBudget, limits: ModelLimits) -> AttributeInfo fails { OnnxError } {
+    let name: Option<str> = .None
+    let kind: Option<i32> = .None
+    let float_value: Option<f32> = .None
+    let int_value: Option<i64> = .None
+    let ints_present = false
+    let ints: Vec<i64> = []
+    let tensor: Option<InitializerInfo> = .None
+    while model_next(mut reader, data, mut budget)? is .Some(field) {
+        match field.number() {
+            1 => {
+                if name is .Some(_) { fail invalid_model(field.end(), "duplicate attribute name") }
+                name = .Some(model_string(reader, data, field)?)
+            }
+            2 => {
+                if float_value is .Some(_) { fail invalid_model(field.end(), "duplicate attribute float") }
+                float_value = .Some(model_float(reader, data, field)?)
+            }
+            3 => {
+                if int_value is .Some(_) { fail invalid_model(field.end(), "duplicate attribute integer") }
+                int_value = .Some(model_int64(reader, data, field)?)
+            }
+            4 | 6 | 7 | 9 | 10 | 11 | 14 | 15 | 22 | 23 => fail .UnsupportedFeature { feature: "attribute value type" },
+            5 => {
+                if tensor is .Some(_) { fail invalid_model(field.end(), "duplicate tensor attribute") }
+                let child = model_child(reader, data, field)?
+                tensor = .Some(parse_initializer(mut child, data, mut budget, limits, false)?)
+            }
+            8 => {
+                ints_present = true
+                model_repeated_int64(reader, data, field, mut ints)?
+            }
+            13 => { let _ = model_string(reader, data, field)? }
+            20 => {
+                if kind is .Some(_) { fail invalid_model(field.end(), "duplicate attribute type") }
+                kind = .Some(model_int32(reader, data, field)?)
+            }
+            21 => {
+                if !model_string(reader, data, field)?.is_empty() {
+                    fail .UnsupportedFeature { feature: "attribute reference" }
+                }
+            }
+            _ => (),
+        }
+    }
+    let .Some(name) = name else { fail invalid_model(0, "attribute missing name") }
+    let .Some(kind) = kind else { fail invalid_model(0, "attribute missing type") }
+    if kind == 1 {
+        let .Some(value) = float_value else { fail invalid_model(0, "float attribute missing value") }
+        if int_value is .Some(_) || ints_present || tensor is .Some(_) { fail invalid_model(0, "conflicting attribute values") }
+        return AttributeInfo { name: name, kind: .Float, float_value: value, int_value: 0, ints: [], tensor: .None }
+    }
+    if kind == 2 {
+        let .Some(value) = int_value else { fail invalid_model(0, "integer attribute missing value") }
+        if float_value is .Some(_) || ints_present || tensor is .Some(_) { fail invalid_model(0, "conflicting attribute values") }
+        return AttributeInfo { name: name, kind: .Int, float_value: 0.0, int_value: value, ints: [], tensor: .None }
+    }
+    if kind == 4 {
+        let .Some(value) = tensor else { fail invalid_model(0, "tensor attribute missing value") }
+        if float_value is .Some(_) || int_value is .Some(_) || ints_present { fail invalid_model(0, "conflicting attribute values") }
+        return AttributeInfo { name: name, kind: .Tensor, float_value: 0.0, int_value: 0, ints: [], tensor: .Some(value) }
+    }
+    if kind == 7 {
+        if !ints_present || float_value is .Some(_) || int_value is .Some(_) || tensor is .Some(_) {
+            fail invalid_model(0, "integer-list attribute has invalid values")
+        }
+        return AttributeInfo { name: name, kind: .Ints, float_value: 0.0, int_value: 0, ints: ints, tensor: .None }
+    }
+    fail .UnsupportedFeature { feature: "attribute value type" }
+}
+
+priv fn repeated_float_count(reader: WireReader, data: [u8], field: proto.Field, max_count: u64) -> u64 fails { OnnxError } {
+    if field.wire() == .Fixed32 {
+        let _ = model_float(reader, data, field)?
+        return 1
+    }
+    if field.wire() != .LengthDelimited {
+        let _ = model_float(reader, data, field)?
+    }
+    let payload = model_bytes(reader, data, field)?
+    if payload.len() % 4 != 0 {
+        fail invalid_model(field.end(), "packed float_data length is not divisible by four")
+    }
+    let count = payload.len() / 4
+    if count > max_count {
+        fail .ResourceLimit { resource: "typed tensor values", limit: max_count }
+    }
+    count
+}
+
+priv fn model_repeated_float(reader: WireReader, data: [u8], field: proto.Field, mut out: Vec<f32>) fails { OnnxError } {
+    if field.wire() == .Fixed32 {
+        out.push(model_float(reader, data, field)?)
+        return
+    }
+    if field.wire() != .LengthDelimited {
+        let _ = model_float(reader, data, field)?
+    }
+    let payload = model_bytes(reader, data, field)?
+    if payload.len() % 4 != 0 {
+        fail invalid_model(field.end(), "packed float_data length is not divisible by four")
+    }
+    for i in 0..payload.len() / 4 {
+        out.push(std.f32.from_bits(std.bytes.load_u32_le(payload, i * 4)))
+    }
+}
+
+priv fn repeated_int64_count(reader: WireReader, data: [u8], field: proto.Field, max_count: u64) -> u64 fails { OnnxError } {
+    if field.wire() == .Varint {
+        let _ = model_int64(reader, data, field)?
+        return 1
+    }
+    if field.wire() != .LengthDelimited {
+        let values: Vec<i64> = []
+        model_repeated_int64(reader, data, field, mut values)?
+    }
+    let payload = model_bytes(reader, data, field)?
+    let at: u64 = 0
+    let count: u64 = 0
+    while at < payload.len() {
+        let bytes_in_value: u64 = 0
+        let complete = false
+        while at < payload.len() && bytes_in_value < 10 {
+            let byte = payload[at]
+            at += 1
+            bytes_in_value += 1
+            if byte < 128u8 {
+                if bytes_in_value == 10 && byte > 1u8 {
+                    fail invalid_model(field.end(), "packed int64 varint overflows")
+                }
+                complete = true
+                break
+            }
+            if bytes_in_value == 10 {
+                fail invalid_model(field.end(), "packed int64 varint is too long")
+            }
+        }
+        if !complete { fail invalid_model(field.end(), "truncated packed int64 varint") }
+        if count >= max_count {
+            fail .ResourceLimit { resource: "typed tensor values", limit: max_count }
+        }
+        count += 1
+    }
+    count
+}
+
+const M2_LINEAR_HEX: str = "0807120f626c6f6f6472742d666978747572651a05302e312e3022136f72672e626c6f6f6472742e6669787475726528013a9e010a190a01580a015712015a1a066d61746d756c22064d61744d756c0a140a015a0a01421201591a0462696173220341646412096d322d6c696e6561722a230803080210014201574a180000803f0000004000004040000080400000a0400000c0402a11080210014201424a08000080bf0000003f5a130a0158120e0a0c080112080a0208020a02080362130a0159120e0a0c080112080a0208020a02080242040a00100d720d0a076669787475726512026d32"
+
+priv fn fixture_model() -> Vec<u8> fails { std.Malformed } {
+    std.enc.hex_decode_vec(M2_LINEAR_HEX)?
+}
+
+priv fn tiny_model(ir_version: u64, opset_version: u64) -> Vec<u8> {
+    let graph_writer = proto.Writer.new()
+    graph_writer.string(2, "empty")
+    let graph = graph_writer.finish()
+
+    let opset_writer = proto.Writer.new()
+    opset_writer.string(1, "")
+    opset_writer.uint64(2, opset_version)
+    let opset = opset_writer.finish()
+
+    let writer = proto.Writer.new()
+    writer.uint64(1, ir_version)
+    writer.message(7, graph.view_of())
+    writer.message(8, opset.view_of())
+    writer.finish()
+}
+
+priv fn inspection_error(data: [u8], limits: ModelLimits) -> Option<OnnxError> {
+    try {
+        let _ = inspect_model(data, limits)?
+        Option.None
+    } catch {
+        error => Option.Some(error),
+    }
+}
+
+
+priv fn planning_error(model: ModelInfo, limits: ModelLimits) -> Option<OnnxError> {
+    try {
+        let _ = plan_model(model, limits)?
+        Option.None
+    } catch {
+        error => Option.Some(error),
+    }
+}
+
+priv fn parse_initializer_bytes(data: [u8], limits: ModelLimits) -> InitializerInfo fails { OnnxError } {
+    let reader = model_reader(data, limits)?
+    let budget = WireBudget.new(limits.wire)
+    parse_initializer(mut reader, data, mut budget, limits, true)?
+}
+
+priv fn initializer_error(data: [u8], limits: ModelLimits) -> Option<OnnxError> {
+    try {
+        let _ = parse_initializer_bytes(data, limits)?
+        Option.None
+    } catch {
+        error => Option.Some(error),
+    }
+}
+
+priv fn graph_test_spec(name: str, dtype: DType, shape: Vec<u64>) -> TensorSpec {
+    TensorSpec { name: name.clone(), dtype: dtype, shape: shape.view_of().to_vec() }
+}
+
+priv fn graph_test_node(name: str, op_type: str, inputs: Vec<str>, outputs: Vec<str>, attributes: Vec<AttributeInfo>) -> NodeInfo {
+    NodeInfo {
+        name: name.clone(),
+        domain: "",
+        op_type: op_type.clone(),
+        inputs: inputs.view_of().to_vec(),
+        outputs: outputs.view_of().to_vec(),
+        attributes: attributes.view_of().to_vec(),
+    }
+}
+
+priv fn graph_test_model(inputs: Vec<TensorSpec>, outputs: Vec<TensorSpec>, value_info: Vec<TensorSpec>, nodes: Vec<NodeInfo>, initializers: Vec<InitializerInfo>) -> ModelInfo {
+    ModelInfo {
+        ir_version: 7,
+        producer_name: "",
+        producer_version: "",
+        domain: "",
+        model_version: 0,
+        opset_domain: "",
+        opset_version: 13,
+        graph_name: "graph-test",
+        inputs: inputs.view_of().to_vec(),
+        outputs: outputs.view_of().to_vec(),
+        value_info: value_info.view_of().to_vec(),
+        nodes: nodes.view_of().to_vec(),
+        initializers: initializers.view_of().to_vec(),
+        metadata_props: [],
+        decoded_fields: 0,
+    }
+}
+
+priv fn graph_test_initializer(name: str, dtype: DType, shape: Vec<u64>, float_values: Vec<f32>, int64_values: Vec<i64>) -> InitializerInfo {
+    InitializerInfo {
+        spec: TensorSpec { name: name.clone(), dtype: dtype, shape: shape.view_of().to_vec() },
+        byte_len: 0,
+        float_values: float_values.view_of().to_vec(),
+        int64_values: int64_values.view_of().to_vec(),
+    }
+}
+
+priv fn graph_test_int_attribute(name: str, value: i64) -> AttributeInfo {
+    AttributeInfo { name: name.clone(), kind: .Int, float_value: 0.0, int_value: value, ints: [], tensor: .None }
+}
+
+priv fn graph_test_float_attribute(name: str, value: f32) -> AttributeInfo {
+    AttributeInfo { name: name.clone(), kind: .Float, float_value: value, int_value: 0, ints: [], tensor: .None }
+}
+
+priv fn graph_test_ints_attribute(name: str, values: Vec<i64>) -> AttributeInfo {
+    AttributeInfo { name: name.clone(), kind: .Ints, float_value: 0.0, int_value: 0, ints: values.view_of().to_vec(), tensor: .None }
+}
+
+priv fn graph_test_tensor_attribute(name: str, value: InitializerInfo) -> AttributeInfo {
+    let copied = InitializerInfo {
+        spec: TensorSpec { name: value.spec.name.clone(), dtype: value.spec.dtype, shape: value.spec.shape.view_of().to_vec() },
+        byte_len: value.byte_len,
+        float_values: value.float_values.view_of().to_vec(),
+        int64_values: value.int64_values.view_of().to_vec(),
+    }
+    AttributeInfo { name: name.clone(), kind: .Tensor, float_value: 0.0, int_value: 0, ints: [], tensor: .Some(copied) }
+}
+
+test "ONNX inspection agrees with pinned Python fixture metadata" {
+    let data = fixture_model()?
+    let info = inspect_model(data, ModelLimits.mvp())?
+    assert info.ir_version == 7
+    assert info.producer_name == "bloodrt-fixture"
+    assert info.producer_version == "0.1.0"
+    assert info.domain == "org.bloodrt.fixture"
+    assert info.model_version == 1
+    assert info.opset_domain == "" && info.opset_version == 13
+    assert info.graph_name == "m2-linear"
+    assert info.inputs.len() == 1
+    assert info.inputs[0].name == "X" && info.inputs[0].dtype == .Float32
+    assert info.inputs[0].shape == [2u64, 3u64]
+    assert info.outputs.len() == 1
+    assert info.outputs[0].name == "Y" && info.outputs[0].shape == [2u64, 2u64]
+    assert info.outputs[0].dtype == .Float32
+    assert info.nodes.len() == 2
+    assert info.nodes[0].name == "matmul" && info.nodes[0].op_type == "MatMul"
+    assert info.nodes[0].inputs == ["X", "W"] && info.nodes[0].outputs == ["Z"]
+    assert info.nodes[0].domain == ""
+    assert info.nodes[1].name == "bias" && info.nodes[1].op_type == "Add"
+    assert info.nodes[1].domain == ""
+    assert info.nodes[1].inputs == ["Z", "B"] && info.nodes[1].outputs == ["Y"]
+    assert info.initializers.len() == 2
+    assert info.initializers[0].spec.name == "W"
+    assert info.initializers[0].spec.dtype == .Float32
+    assert info.initializers[0].spec.shape == [3u64, 2u64]
+    assert info.initializers[0].byte_len == 24
+    assert info.initializers[1].spec.name == "B"
+    assert info.initializers[1].spec.dtype == .Float32
+    assert info.initializers[1].spec.shape == [2u64]
+    assert info.initializers[1].byte_len == 8
+    assert info.metadata_props == [MetadataProperty { key: "fixture", value: "m2" }]
+    assert info.decoded_fields > 20
+}
+
+test "ONNX inspection rejects truncated bytes and unsupported versions" {
+    let data = fixture_model()?
+    let truncated = data[0..data.len() - 1]
+    assert inspection_error(truncated, ModelLimits.mvp()) is .Some(.Wire { .. })
+
+    let invalid_ir = tiny_model(8, 13)
+    assert inspection_error(invalid_ir.view_of(), ModelLimits.mvp())
+        == Option.Some(.UnsupportedVersion { component: "IR", version: 8 })
+    let invalid_opset = tiny_model(7, 14)
+    assert inspection_error(invalid_opset.view_of(), ModelLimits.mvp())
+        == Option.Some(.UnsupportedVersion { component: "opset", version: 14 })
+}
+
+test "ONNX inspection applies configured message and graph limits" {
+    let data = fixture_model()?
+    let tiny = ModelLimits { wire: WireLimits { max_message_bytes: 8 }, ..ModelLimits.mvp() }
+    assert inspection_error(data, tiny) is .Some(.Wire { .. })
+
+    let few_nodes = ModelLimits { max_nodes: 1, ..ModelLimits.mvp() }
+    assert inspection_error(data, few_nodes)
+        == Option.Some(.ResourceLimit { resource: "nodes", limit: 1 })
+    let small_tensor = ModelLimits { max_tensor_bytes: 4, ..ModelLimits.mvp() }
+    assert inspection_error(data, small_tensor)
+        == Option.Some(.ResourceLimit { resource: "tensor bytes", limit: 4 })
+    let low_rank = ModelLimits { max_rank: 1, ..ModelLimits.mvp() }
+    assert inspection_error(data, low_rank)
+        == Option.Some(.ResourceLimit { resource: "tensor rank", limit: 1 })
+}
+
+test "ONNX inspection applies configured value-list limit" {
+    let data = fixture_model()?
+    let few_values = ModelLimits { max_values: 1, ..ModelLimits.mvp() }
+    assert inspection_error(data, few_values)
+        == Option.Some(.ResourceLimit { resource: "node inputs", limit: 1 })
+}
+
+
+test "TensorProto inspection validates packed and unpacked float and int64 data" {
+    let float_writer = proto.Writer.new()
+    float_writer.uint64(1, 2)
+    float_writer.int32(2, 1)
+    float_writer.float(4, 1.5)
+    float_writer.packed_float(4, [2.0f32])
+    float_writer.string(8, "F")
+    let float_bytes = float_writer.finish()
+    let float_info = parse_initializer_bytes(float_bytes.view_of(), ModelLimits.mvp())?
+    assert float_info.spec.dtype == .Float32
+    assert float_info.spec.shape == [2u64]
+    assert float_info.byte_len == 8
+    assert float_info.float_values == [1.5f32, 2.0f32]
+
+    let int64_writer = proto.Writer.new()
+    int64_writer.int64(1, 2)
+    int64_writer.int32(2, 7)
+    int64_writer.int64(7, 12)
+    int64_writer.packed_int64(7, [13i64])
+    int64_writer.string(8, "I")
+    let int64_bytes = int64_writer.finish()
+    let int64_info = parse_initializer_bytes(int64_bytes.view_of(), ModelLimits.mvp())?
+    assert int64_info.spec.dtype == .Int64
+    assert int64_info.spec.shape == [2u64]
+    assert int64_info.byte_len == 16
+    assert int64_info.int64_values == [12i64, 13i64]
+
+    let raw_writer = proto.Writer.new()
+    raw_writer.uint64(1, 2)
+    raw_writer.int32(2, 7)
+    raw_writer.string(8, "raw")
+    raw_writer.bytes(9, [12u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 13u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8])
+    let raw_bytes = raw_writer.finish()
+    let raw_info = parse_initializer_bytes(raw_bytes.view_of(), ModelLimits.mvp())?
+    assert raw_info.int64_values == [12i64, 13i64]
+
+
+    let raw_float_writer = proto.Writer.new()
+    raw_float_writer.uint64(1, 2)
+    raw_float_writer.int32(2, 1)
+    raw_float_writer.string(8, "raw-float")
+    raw_float_writer.bytes(9, [0u8, 0u8, 192u8, 63u8, 0u8, 0u8, 0u8, 192u8])
+    let raw_float_bytes = raw_float_writer.finish()
+    let raw_float_info = parse_initializer_bytes(raw_float_bytes.view_of(), ModelLimits.mvp())?
+    assert raw_float_info.float_values == [1.5f32, -2.0f32]
+}
+
+test "TensorProto inspection rejects conflicting malformed and external data" {
+    let short_writer = proto.Writer.new()
+    short_writer.uint64(1, 1)
+    short_writer.int32(2, 1)
+    short_writer.string(8, "short")
+    short_writer.bytes(9, [0u8, 0u8, 0u8])
+    let short_bytes = short_writer.finish()
+    assert initializer_error(short_bytes.view_of(), ModelLimits.mvp()) is .Some(.InvalidModel { .. })
+
+    let conflict_writer = proto.Writer.new()
+    conflict_writer.uint64(1, 1)
+    conflict_writer.int32(2, 1)
+    conflict_writer.float(4, 1.0)
+    conflict_writer.string(8, "conflict")
+    conflict_writer.bytes(9, [0u8, 0u8, 128u8, 63u8])
+    let conflict_bytes = conflict_writer.finish()
+    assert initializer_error(conflict_bytes.view_of(), ModelLimits.mvp()) is .Some(.InvalidModel { .. })
+
+    let count_writer = proto.Writer.new()
+    count_writer.uint64(1, 2)
+    count_writer.int32(2, 1)
+    count_writer.float(4, 1.0)
+    count_writer.string(8, "count")
+    let count_bytes = count_writer.finish()
+    assert initializer_error(count_bytes.view_of(), ModelLimits.mvp()) is .Some(.InvalidModel { .. })
+
+    let external_writer = proto.Writer.new()
+    external_writer.uint64(1, 1)
+    external_writer.int32(2, 1)
+    external_writer.string(8, "external")
+    external_writer.bytes(13, [0u8])
+    let external_bytes = external_writer.finish()
+    assert initializer_error(external_bytes.view_of(), ModelLimits.mvp())
+        is .Some(.UnsupportedFeature { feature: "external tensor data" })
+
+    let malformed_writer = proto.Writer.new()
+    malformed_writer.uint64(1, 1)
+    malformed_writer.int32(2, 7)
+    malformed_writer.string(8, "malformed")
+    malformed_writer.bytes(7, [0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8, 0x80u8])
+    let malformed_bytes = malformed_writer.finish()
+    assert initializer_error(malformed_bytes.view_of(), ModelLimits.mvp()) is .Some(.InvalidModel { .. })
+}
+
+
+test "ONNX inspection maps node attributes and planner rejects unsupported attributes" {
+    let attribute_writer = proto.Writer.new()
+    attribute_writer.string(1, "axis")
+    attribute_writer.int64(3, 1)
+    attribute_writer.int32(20, 2)
+    let attribute = attribute_writer.finish()
+
+    let node_writer = proto.Writer.new()
+    node_writer.string(1, "X")
+    node_writer.string(2, "Y")
+    node_writer.string(4, "Identity")
+    node_writer.message(5, attribute.view_of())
+    let node = node_writer.finish()
+
+    let graph_writer = proto.Writer.new()
+    graph_writer.message(1, node.view_of())
+    graph_writer.string(2, "with-attribute")
+    let graph = graph_writer.finish()
+
+    let opset_writer = proto.Writer.new()
+    opset_writer.string(1, "")
+    opset_writer.uint64(2, 13)
+    let opset = opset_writer.finish()
+
+    let model_writer = proto.Writer.new()
+    model_writer.uint64(1, 7)
+    model_writer.message(7, graph.view_of())
+    model_writer.message(8, opset.view_of())
+    let model = model_writer.finish()
+    let info = inspect_model(model.view_of(), ModelLimits.mvp())?
+    assert info.nodes[0].attributes.len() == 1
+    assert info.nodes[0].attributes[0].name == "axis"
+    assert info.nodes[0].attributes[0].kind == .Int
+    assert info.nodes[0].attributes[0].int_value == 1
+    assert planning_error(info, ModelLimits.mvp())
+        is .Some(.UnsupportedFeature { feature: "operator attribute" })
+}
+
+test "graph plan resolves fixture values and infers stable MatMul Add shapes" {
+    let first_info = inspect_model(fixture_model()?, ModelLimits.mvp())?
+    let first = plan_model(first_info, ModelLimits.mvp())?
+    let second = plan_model(inspect_model(fixture_model()?, ModelLimits.mvp())?, ModelLimits.mvp())?
+    assert first == second
+    assert first.nodes.len() == 2
+    assert first.nodes[0].operator == .MatMul && first.nodes[1].operator == .Add
+    assert first.nodes[1].inputs[0] == Option.Some(first.nodes[0].output)
+    assert first.values[first.nodes[0].output.index.to_u64()].shape == [2u64, 2u64]
+    assert first.values[first.nodes[1].output.index.to_u64()].shape == [2u64, 2u64]
+}
+
+test "graph plan rejects duplicate values, missing references and cycles" {
+    let duplicate = graph_test_model(
+        [graph_test_spec("X", .Float32, [1u64].to_vec())].to_vec(),
+        [],
+        [],
+        [graph_test_node("duplicate", "Identity", ["X"].to_vec(), ["X"].to_vec(), [])].to_vec(),
+        [],
+    )
+    assert planning_error(duplicate, ModelLimits.mvp())
+        is .Some(.InvalidModel { reason: "duplicate graph value definition", .. })
+
+    let missing = graph_test_model(
+        [],
+        [],
+        [],
+        [graph_test_node("missing", "Identity", ["absent"].to_vec(), ["Y"].to_vec(), [])].to_vec(),
+        [],
+    )
+    assert planning_error(missing, ModelLimits.mvp())
+        is .Some(.InvalidModel { reason: "node input references an undefined value", .. })
+
+    let cycle = graph_test_model(
+        [],
+        [],
+        [],
+        [
+            graph_test_node("first", "Identity", ["B"].to_vec(), ["A"].to_vec(), []),
+            graph_test_node("second", "Identity", ["A"].to_vec(), ["B"].to_vec(), []),
+        ].to_vec(),
+        [],
+    )
+    assert planning_error(cycle, ModelLimits.mvp()) is .Some(.GraphCycle { .. })
+}
+
+test "Gemm plan handles transposed matrices and an omitted optional C input" {
+    let node = graph_test_node(
+        "gemm",
+        "Gemm",
+        ["A", "B", ""].to_vec(),
+        ["Y"].to_vec(),
+        [
+            graph_test_float_attribute("alpha", 0.5),
+            graph_test_float_attribute("beta", 2.0),
+            graph_test_int_attribute("transA", 1),
+            graph_test_int_attribute("transB", 1),
+        ].to_vec(),
+    )
+    let model = graph_test_model(
+        [
+            graph_test_spec("A", .Float32, [3u64, 2u64].to_vec()),
+            graph_test_spec("B", .Float32, [4u64, 3u64].to_vec()),
+        ].to_vec(),
+        [graph_test_spec("Y", .Float32, [2u64, 4u64].to_vec())].to_vec(),
+        [],
+        [node].to_vec(),
+        [],
+    )
+    let plan = plan_model(model, ModelLimits.mvp())?
+    assert plan.nodes[0].inputs.len() == 3
+    assert plan.nodes[0].inputs[2] is .None
+    assert plan.nodes[0].attributes == .Gemm { alpha: 0.5, beta: 2.0, trans_a: true, trans_b: true }
+    assert plan.values[plan.nodes[0].output.index.to_u64()].shape == [2u64, 4u64]
+}
+
+test "graph plan rejects invalid optional inputs and unsupported operators" {
+    let empty_optional = graph_test_model(
+        [graph_test_spec("A", .Float32, [2u64].to_vec())].to_vec(),
+        [],
+        [],
+        [graph_test_node("add", "Add", ["A", ""].to_vec(), ["Y"].to_vec(), [])].to_vec(),
+        [],
+    )
+    assert planning_error(empty_optional, ModelLimits.mvp())
+        is .Some(.InvalidModel { reason: "empty optional input is not allowed by operator schema", .. })
+
+    let unsupported = graph_test_model(
+        [],
+        [],
+        [],
+        [graph_test_node("unsupported", "Dropout", [], ["Y"].to_vec(), [])].to_vec(),
+        [],
+    )
+    assert planning_error(unsupported, ModelLimits.mvp())
+        is .Some(.UnsupportedOperator { domain: "", op_type: "Dropout", version: 13 })
+
+
+    let bad_gemm_flag = graph_test_model(
+        [],
+        [],
+        [],
+        [graph_test_node("bad-gemm", "Gemm", ["A", "B"].to_vec(), ["Y"].to_vec(), [graph_test_int_attribute("transA", 2)].to_vec())].to_vec(),
+        [],
+    )
+    assert planning_error(bad_gemm_flag, ModelLimits.mvp())
+        is .Some(.InvalidModel { reason: "Gemm transpose attributes must be zero or one", .. })
+}
+
+test "Reshape Transpose and Softmax inference preserves declared output shapes" {
+    let reshape = graph_test_model(
+        [graph_test_spec("X", .Float32, [2u64, 3u64].to_vec())].to_vec(),
+        [graph_test_spec("Y", .Float32, [3u64, 2u64].to_vec())].to_vec(),
+        [],
+        [graph_test_node("reshape", "Reshape", ["X", "shape"].to_vec(), ["Y"].to_vec(), [])].to_vec(),
+        [graph_test_initializer("shape", .Int64, [2u64].to_vec(), [], [3i64, 2i64].to_vec())].to_vec(),
+    )
+    let reshape_plan = plan_model(reshape, ModelLimits.mvp())?
+    assert reshape_plan.values[reshape_plan.nodes[0].output.index.to_u64()].shape == [3u64, 2u64]
+
+    let reshape_zero = graph_test_model(
+        [graph_test_spec("X", .Float32, [2u64, 3u64].to_vec())].to_vec(),
+        [graph_test_spec("Y", .Float32, [2u64, 3u64].to_vec())].to_vec(),
+        [],
+        [graph_test_node("reshape-zero", "Reshape", ["X", "shape"].to_vec(), ["Y"].to_vec(), [])].to_vec(),
+        [graph_test_initializer("shape", .Int64, [2u64].to_vec(), [], [0i64, -1i64].to_vec())].to_vec(),
+    )
+    let reshape_zero_plan = plan_model(reshape_zero, ModelLimits.mvp())?
+    assert reshape_zero_plan.values[reshape_zero_plan.nodes[0].output.index.to_u64()].shape == [2u64, 3u64]
+
+
+    let dynamic_shape = graph_test_model(
+        [
+            graph_test_spec("X", .Float32, [2u64, 3u64].to_vec()),
+            graph_test_spec("shape", .Int64, [2u64].to_vec()),
+        ].to_vec(),
+        [],
+        [],
+        [graph_test_node("reshape-dynamic", "Reshape", ["X", "shape"].to_vec(), ["Y"].to_vec(), [])].to_vec(),
+        [],
+    )
+    assert planning_error(dynamic_shape, ModelLimits.mvp())
+        is .Some(.UnsupportedFeature { feature: "dynamic Reshape shape" })
+
+    let transpose = graph_test_model(
+        [graph_test_spec("X", .Float32, [2u64, 3u64].to_vec())].to_vec(),
+        [graph_test_spec("Y", .Float32, [3u64, 2u64].to_vec())].to_vec(),
+        [],
+        [graph_test_node(
+            "transpose",
+            "Transpose",
+            ["X"].to_vec(),
+            ["Y"].to_vec(),
+            [graph_test_ints_attribute("perm", [1i64, 0i64].to_vec())].to_vec(),
+        )].to_vec(),
+        [],
+    )
+    let transpose_plan = plan_model(transpose, ModelLimits.mvp())?
+    assert transpose_plan.nodes[0].attributes == .Transpose { perm: [1u64, 0u64].to_vec() }
+    assert transpose_plan.values[transpose_plan.nodes[0].output.index.to_u64()].shape == [3u64, 2u64]
+
+
+    let transpose_default = graph_test_model(
+        [graph_test_spec("X", .Float32, [2u64, 3u64, 4u64].to_vec())].to_vec(),
+        [graph_test_spec("Y", .Float32, [4u64, 3u64, 2u64].to_vec())].to_vec(),
+        [],
+        [graph_test_node("transpose-default", "Transpose", ["X"].to_vec(), ["Y"].to_vec(), [])].to_vec(),
+        [],
+    )
+    let transpose_default_plan = plan_model(transpose_default, ModelLimits.mvp())?
+    assert transpose_default_plan.values[transpose_default_plan.nodes[0].output.index.to_u64()].shape == [4u64, 3u64, 2u64]
+
+    let softmax = graph_test_model(
+        [graph_test_spec("X", .Float32, [2u64, 3u64].to_vec())].to_vec(),
+        [graph_test_spec("Y", .Float32, [2u64, 3u64].to_vec())].to_vec(),
+        [],
+        [graph_test_node("softmax", "Softmax", ["X"].to_vec(), ["Y"].to_vec(), [graph_test_int_attribute("axis", -1)].to_vec())].to_vec(),
+        [],
+    )
+    let softmax_plan = plan_model(softmax, ModelLimits.mvp())?
+    assert softmax_plan.nodes[0].attributes == .Softmax { axis: 1 }
+}
+
+test "MatMul inference broadcasts batch dimensions and Constant retains tensor metadata" {
+    let matmul = graph_test_model(
+        [
+            graph_test_spec("A", .Float32, [2u64, 1u64, 3u64, 4u64].to_vec()),
+            graph_test_spec("B", .Float32, [1u64, 5u64, 4u64, 6u64].to_vec()),
+        ].to_vec(),
+        [graph_test_spec("Y", .Float32, [2u64, 5u64, 3u64, 6u64].to_vec())].to_vec(),
+        [],
+        [graph_test_node("matmul", "MatMul", ["A", "B"].to_vec(), ["Y"].to_vec(), [])].to_vec(),
+        [],
+    )
+    let matmul_plan = plan_model(matmul, ModelLimits.mvp())?
+    assert matmul_plan.values[matmul_plan.nodes[0].output.index.to_u64()].shape == [2u64, 5u64, 3u64, 6u64]
+
+
+    let vector_matmul = graph_test_model(
+        [
+            graph_test_spec("A", .Float32, [3u64].to_vec()),
+            graph_test_spec("B", .Float32, [3u64].to_vec()),
+        ].to_vec(),
+        [graph_test_spec("Y", .Float32, [])].to_vec(),
+        [],
+        [graph_test_node("vector-matmul", "MatMul", ["A", "B"].to_vec(), ["Y"].to_vec(), [])].to_vec(),
+        [],
+    )
+    let vector_plan = plan_model(vector_matmul, ModelLimits.mvp())?
+    assert vector_plan.values[vector_plan.nodes[0].output.index.to_u64()].shape == []
+
+    let constant_value = graph_test_initializer("", .Float32, [2u64].to_vec(), [1.5f32, -2.0f32].to_vec(), [])
+    let constant = graph_test_model(
+        [],
+        [graph_test_spec("Y", .Float32, [2u64].to_vec())].to_vec(),
+        [],
+        [graph_test_node("constant", "Constant", [], ["Y"].to_vec(), [graph_test_tensor_attribute("value", constant_value)].to_vec())].to_vec(),
+        [],
+    )
+    let constant_plan = plan_model(constant, ModelLimits.mvp())?
+    assert constant_plan.nodes[0].attributes is .Constant { .. }
+    assert constant_plan.values[constant_plan.nodes[0].output.index.to_u64()].shape == [2u64]
+
+    assert constant_plan.nodes[0].attributes == .Constant {
+        value_spec: graph_test_spec("", .Float32, [2u64].to_vec()),
+        float_values: [1.5f32, -2.0f32].to_vec(),
+        int64_values: [],
+    }
+}
+
+test "graph plan checks inferred value_info and rejects incompatible operator types" {
+    let mismatch = graph_test_model(
+        [graph_test_spec("X", .Float32, [2u64].to_vec())].to_vec(),
+        [graph_test_spec("Y", .Float32, [2u64].to_vec())].to_vec(),
+        [graph_test_spec("Y", .Float32, [3u64].to_vec())].to_vec(),
+        [graph_test_node("identity", "Identity", ["X"].to_vec(), ["Y"].to_vec(), [])].to_vec(),
+        [],
+    )
+    assert planning_error(mismatch, ModelLimits.mvp()) is .Some(.InvalidShape { .. })
+
+    let wrong_type = graph_test_model(
+        [
+            graph_test_spec("A", .Int64, [2u64].to_vec()),
+            graph_test_spec("B", .Int64, [2u64].to_vec()),
+        ].to_vec(),
+        [],
+        [],
+        [graph_test_node("add", "Add", ["A", "B"].to_vec(), ["Y"].to_vec(), [])].to_vec(),
+        [],
+    )
+    assert planning_error(wrong_type, ModelLimits.mvp()) is .Some(.UnsupportedType { op_type: "Add" })
+}
+
+
+test "Relu Sigmoid and Identity preserve concrete graph shapes" {
+    let model = graph_test_model(
+        [graph_test_spec("X", .Float32, [2u64, 3u64].to_vec())].to_vec(),
+        [graph_test_spec("Y", .Float32, [2u64, 3u64].to_vec())].to_vec(),
+        [],
+        [
+            graph_test_node("relu", "Relu", ["X"].to_vec(), ["R"].to_vec(), []),
+            graph_test_node("sigmoid", "Sigmoid", ["R"].to_vec(), ["S"].to_vec(), []),
+            graph_test_node("identity", "Identity", ["S"].to_vec(), ["Y"].to_vec(), []),
+        ].to_vec(),
+        [],
+    )
+    let plan = plan_model(model, ModelLimits.mvp())?
+    assert plan.nodes[0].operator == .Relu
+    assert plan.nodes[1].operator == .Sigmoid
+    assert plan.nodes[2].operator == .Identity
+    assert plan.values[plan.nodes[2].output.index.to_u64()].shape == [2u64, 3u64]
+}
+
+
+test "graph plan rejects custom domains and preserves declared output order" {
+    let custom_node = graph_test_node("custom", "Identity", ["X"].to_vec(), ["Y"].to_vec(), [])
+    custom_node.domain = "vendor.example"
+    let custom_domain = graph_test_model([], [], [], [custom_node].to_vec(), [])
+    assert planning_error(custom_domain, ModelLimits.mvp())
+        is .Some(.UnsupportedOperator { domain: "vendor.example", op_type: "Identity", version: 13 })
+
+    let outputs = graph_test_model(
+        [
+            graph_test_spec("A", .Float32, [1u64].to_vec()),
+            graph_test_spec("B", .Float32, [1u64].to_vec()),
+        ].to_vec(),
+        [
+            graph_test_spec("B", .Float32, [1u64].to_vec()),
+            graph_test_spec("A", .Float32, [1u64].to_vec()),
+        ].to_vec(),
+        [],
+        [],
+        [],
+    )
+    let plan = plan_model(outputs, ModelLimits.mvp())?
+    assert plan.outputs == [ValueId { index: 1u32 }, ValueId { index: 0u32 }]
+}
+
+
+test "graph plan rejects unsupported IR and opset versions" {
+    let invalid_ir = graph_test_model([], [], [], [], [])
+    invalid_ir.ir_version = 8
+    assert planning_error(invalid_ir, ModelLimits.mvp())
+        == Option.Some(.UnsupportedVersion { component: "IR", version: 8 })
+
+    let invalid_opset = graph_test_model([], [], [], [], [])
+    invalid_opset.opset_version = 14
+    assert planning_error(invalid_opset, ModelLimits.mvp())
+        == Option.Some(.UnsupportedVersion { component: "opset", version: 14 })
+}

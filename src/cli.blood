@@ -1,0 +1,404 @@
+namespace bloodrt
+
+const CLI_VERSION: str = "0.1.0"
+const CLI_MAX_JSON_BYTES: u64 = 67_108_864
+
+@derive(Show)
+priv enum CliError {
+    Usage { reason: str }
+    InvalidInput { reason: str }
+    InvalidJson { reason: str }
+    Model { error: OnnxError }
+    Io { operation: str }
+    ResourceLimit { resource: str, limit: u64 }
+}
+
+priv fn cli_guard_output(current: u64, additional: u64) -> () fails { CliError } {
+    if current > CLI_MAX_JSON_BYTES || additional > CLI_MAX_JSON_BYTES - current {
+        fail .ResourceLimit { resource: "JSON output bytes", limit: CLI_MAX_JSON_BYTES }
+    }
+}
+
+priv fn cli_write_key_str(mut writer: std.json.Writer, key: str, value: str) -> () fails { CliError } {
+    cli_guard_output(writer.len(), std.json.str_encoded_len(key) + 4)?
+    writer.key(key)
+    cli_guard_output(writer.len(), std.json.str_encoded_len(value) + 2)?
+    writer.str(value)
+}
+
+priv fn cli_write_key_u64(mut writer: std.json.Writer, key: str, value: u64) -> () fails { CliError } {
+    cli_guard_output(writer.len(), std.json.str_encoded_len(key) + 4)?
+    writer.key(key)
+    cli_guard_output(writer.len(), 24)?
+    writer.u64(value)
+}
+
+priv fn cli_write_key_i64(mut writer: std.json.Writer, key: str, value: i64) -> () fails { CliError } {
+    cli_guard_output(writer.len(), std.json.str_encoded_len(key) + 4)?
+    writer.key(key)
+    cli_guard_output(writer.len(), 24)?
+    writer.i64(value)
+}
+
+priv fn cli_dtype_name(dtype: DType) -> str fails { CliError } {
+    if dtype == .Float32 {
+        return "float32"
+    }
+    if dtype == .Int64 {
+        return "int64"
+    }
+    fail .InvalidInput { reason: "CLI supports only float32 and int64 tensors" }
+}
+
+priv fn cli_write_spec(mut writer: std.json.Writer, spec: TensorSpec) -> () fails { CliError } {
+    cli_guard_output(writer.len(), 1)?
+    writer.begin_object()
+    cli_write_key_str(mut writer, "name", spec.name)?
+    cli_write_key_str(mut writer, "dtype", cli_dtype_name(spec.dtype)?)?
+    cli_guard_output(writer.len(), 9)?
+    writer.key("shape")
+    cli_guard_output(writer.len(), 1)?
+    writer.begin_array()
+    for dimension in spec.shape {
+        cli_guard_output(writer.len(), 22)?
+        writer.u64(dimension)
+    }
+    cli_guard_output(writer.len(), 1)?
+    writer.end_array()
+    cli_guard_output(writer.len(), 1)?
+    writer.end_object()
+}
+
+priv fn cli_encode_inspection(model: ModelInfo) -> str fails { CliError } {
+    let writer = std.json.Writer.new()
+    cli_guard_output(writer.len(), 1)?
+    writer.begin_object()
+    cli_write_key_u64(mut writer, "ir_version", model.ir_version.to_u64())?
+    cli_write_key_str(mut writer, "producer_name", model.producer_name)?
+    cli_write_key_str(mut writer, "producer_version", model.producer_version)?
+    cli_write_key_str(mut writer, "domain", model.domain)?
+    cli_write_key_i64(mut writer, "model_version", model.model_version)?
+    cli_write_key_str(mut writer, "opset_domain", model.opset_domain)?
+    cli_write_key_i64(mut writer, "opset_version", model.opset_version)?
+    cli_write_key_str(mut writer, "graph_name", model.graph_name)?
+    cli_guard_output(writer.len(), 9)?
+    writer.key("inputs")
+    cli_guard_output(writer.len(), 1)?
+    writer.begin_array()
+    for spec in model.inputs {
+        cli_write_spec(mut writer, spec)?
+    }
+    cli_guard_output(writer.len(), 1)?
+    writer.end_array()
+    cli_guard_output(writer.len(), 10)?
+    writer.key("outputs")
+    cli_guard_output(writer.len(), 1)?
+    writer.begin_array()
+    for spec in model.outputs {
+        cli_write_spec(mut writer, spec)?
+    }
+    cli_guard_output(writer.len(), 1)?
+    writer.end_array()
+    cli_write_key_u64(mut writer, "node_count", model.nodes.len())?
+    cli_write_key_u64(mut writer, "initializer_count", model.initializers.len())?
+    cli_guard_output(writer.len(), 1)?
+    writer.end_object()
+    std.json.Writer.finish(move writer)
+}
+
+priv fn cli_encode_outputs(outputs: [NamedTensor]) -> str fails { CliError } {
+    let writer = std.json.Writer.new()
+    cli_guard_output(writer.len(), 1)?
+    writer.begin_object()
+    for tensor in outputs {
+        cli_guard_output(writer.len(), std.json.str_encoded_len(tensor.name) + 4)?
+        writer.key(tensor.name)
+        cli_guard_output(writer.len(), 1)?
+        writer.begin_object()
+        cli_write_key_str(mut writer, "dtype", cli_dtype_name(tensor.dtype)?)?
+        cli_guard_output(writer.len(), 9)?
+        writer.key("shape")
+        cli_guard_output(writer.len(), 1)?
+        writer.begin_array()
+        for dimension in tensor.shape {
+            cli_guard_output(writer.len(), 22)?
+            writer.u64(dimension)
+        }
+        cli_guard_output(writer.len(), 1)?
+        writer.end_array()
+        cli_guard_output(writer.len(), 8)?
+        writer.key("data")
+        cli_guard_output(writer.len(), 1)?
+        writer.begin_array()
+        if tensor.dtype == .Float32 {
+            for value in tensor.float_values {
+                if !std.f32.is_finite(value) {
+                    fail .InvalidInput { reason: "nonfinite float32 output cannot be encoded as JSON" }
+                }
+                cli_guard_output(writer.len(), 32)?
+                writer.f32(value)
+            }
+        } else {
+            for value in tensor.int64_values {
+                cli_guard_output(writer.len(), 24)?
+                writer.str(std.text.show(value))
+            }
+        }
+        cli_guard_output(writer.len(), 1)?
+        writer.end_array()
+        cli_guard_output(writer.len(), 1)?
+        writer.end_object()
+    }
+    cli_guard_output(writer.len(), 1)?
+    writer.end_object()
+    std.json.Writer.finish(move writer)
+}
+
+priv fn cli_read(path: str, max_bytes: u64) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if path == "-" {
+        let bytes = try {
+            std.sys.Stdio.read_all_bytes(max_bytes)?
+        } catch {
+            _error => fail .Io { operation: "read bounded stdin" },
+        }
+        return bytes
+    }
+    try {
+        std.sys.Fs.read_regular_bounded_nofollow(path, max_bytes)?
+    } catch {
+        _error => fail .Io { operation: "read bounded regular file" },
+    }
+}
+
+priv fn cli_emit(json: str, output_path: Option<str>) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_str(json)
+    bytes.push_byte(10)
+    if output_path is .Some(path) && path != "-" {
+        try {
+            std.sys.Fs.write_atomic(path, bytes.view_of())?
+        } catch {
+            _error => fail .Io { operation: "write output file" },
+        }
+    }
+    try {
+        std.sys.Stdio.write_out(bytes.view_of())?
+    } catch {
+        _error => fail .Io { operation: "write stdout" },
+    }
+}
+
+priv fn cli_input_tensor(name: str, value: std.json.Value, spec: TensorSpec, limits: ModelLimits) -> NamedTensor fails { CliError } {
+    if !value.is_object() || value.len() != 3 {
+        fail .InvalidInput { reason: "each named input must contain exactly dtype, shape, and data" }
+    }
+    let .Some(dtype_value) = value.get_view("dtype") else {
+        fail .InvalidInput { reason: "named input is missing dtype" }
+    }
+    let .Some(dtype_text) = dtype_value.as_str() else {
+        fail .InvalidInput { reason: "input dtype must be a string" }
+    }
+    let dtype = if dtype_text == "float32" {
+        DType.Float32
+    } else if dtype_text == "int64" {
+        DType.Int64
+    } else {
+        fail .InvalidInput { reason: "input dtype must be float32 or int64" }
+    }
+    if dtype != spec.dtype {
+        fail .InvalidInput { reason: "input dtype disagrees with the model" }
+    }
+    let .Some(shape_value) = value.get_view("shape") else {
+        fail .InvalidInput { reason: "named input is missing shape" }
+    }
+    if !shape_value.is_array() || shape_value.len() != spec.shape.len() {
+        fail .InvalidInput { reason: "input shape disagrees with the model" }
+    }
+    let shape: Vec<u64> = Vec.with_capacity<u64>(shape_value.len())
+    for i in 0..shape_value.len() {
+        let .Some(dimension_value) = shape_value.at_view(i) else {
+            fail .InvalidInput { reason: "input shape is incomplete" }
+        }
+        let .Some(dimension) = dimension_value.as_u64() else {
+            fail .InvalidInput { reason: "input dimensions must be nonnegative integers" }
+        }
+        shape.push(dimension)
+    }
+    if shape != spec.shape {
+        fail .InvalidInput { reason: "input shape disagrees with the model" }
+    }
+    let count = try {
+        shape_elements(spec.shape, limits.max_rank)?
+    } catch {
+        error => fail .Model { error: .Tensor { error: error } },
+    }
+    let .Some(data_value) = value.get_view("data") else {
+        fail .InvalidInput { reason: "named input is missing data" }
+    }
+    if !data_value.is_array() || data_value.len() != count {
+        fail .InvalidInput { reason: "input data length disagrees with its shape" }
+    }
+    if dtype == .Float32 {
+        let data: Vec<f32> = Vec.with_capacity<f32>(count)
+        for i in 0..count {
+            let .Some(element) = data_value.at_view(i) else {
+                fail .InvalidInput { reason: "input data is incomplete" }
+            }
+            let .Some(number) = element.as_f64() else {
+                fail .InvalidInput { reason: "float32 input data must contain JSON numbers" }
+            }
+            if !std.f64.is_finite(number) {
+                fail .InvalidInput { reason: "float32 input data must be finite" }
+            }
+            let converted = std.f64.to_f32(number)
+            if !std.f32.is_finite(converted) {
+                fail .InvalidInput { reason: "float32 input value is outside the finite range" }
+            }
+            data.push(converted)
+        }
+        return NamedTensor { name: name.clone(), dtype: .Float32, shape: shape, float_values: data, int64_values: [] }
+    }
+    let data: Vec<i64> = Vec.with_capacity<i64>(count)
+    for i in 0..count {
+        let .Some(element) = data_value.at_view(i) else {
+            fail .InvalidInput { reason: "input data is incomplete" }
+        }
+        let .Some(decimal) = element.as_str() else {
+            fail .InvalidInput { reason: "int64 input data must use decimal strings" }
+        }
+        let integer = try {
+            std.num.parse_i64(decimal)?
+        } catch {
+            _error => fail .InvalidInput { reason: "int64 input data contains an invalid decimal string" },
+        }
+        data.push(integer)
+    }
+    NamedTensor { name: name.clone(), dtype: .Int64, shape: shape, float_values: [], int64_values: data }
+}
+
+priv fn cli_parse_inputs(bytes: [u8], model: ModelInfo, limits: ModelLimits) -> Vec<NamedTensor> fails { CliError } {
+    let json = try {
+        std.json.decode_value_bytes(bytes, 32)?
+    } catch {
+        error => fail .InvalidJson { reason: error.format() },
+    }
+    if !json.is_object() || json.len() != model.inputs.len() {
+        fail .InvalidInput { reason: "input JSON must be an object with exactly the model input names" }
+    }
+    let inputs: Vec<NamedTensor> = Vec.with_capacity<NamedTensor>(model.inputs.len())
+    for spec in model.inputs {
+        let .Some(value) = json.get_view(spec.name) else {
+            fail .InvalidInput { reason: "input JSON is missing a model input name" }
+        }
+        inputs.push(cli_input_tensor(spec.name, value, spec, limits)?)
+    }
+    inputs
+}
+
+priv fn cli_execute_model(move model: ModelInfo, input_bytes: [u8], limits: ModelLimits) -> Vec<NamedTensor> fails { CliError } {
+    let inputs = cli_parse_inputs(input_bytes, model, limits)?
+    let session = try {
+        Session.new(move model, limits)?
+    } catch {
+        error => fail .Model { error: error },
+    }
+    let borrowed_inputs: Vec<view NamedTensor> = Vec.with_capacity<view NamedTensor>(inputs.len())
+    for i in 0..inputs.len() {
+        let .Some(input) = inputs.get_view(i) else {
+            fail .InvalidInput { reason: "input data is unavailable" }
+        }
+        borrowed_inputs.push(move input)
+    }
+    let run_result: Result<Vec<NamedTensor>, OnnxError> = try {
+        .Ok(Session.run(mut session, borrowed_inputs)?)
+    } catch {
+        error => .Err(error),
+    }
+    let close_error: Option<OnnxError> = try {
+        Session.close(move session)?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+    if close_error is .Some(error) {
+        fail .Model { error: error }
+    }
+    match run_result {
+        .Ok(outputs) => outputs,
+        .Err(error) => fail .Model { error: error },
+    }
+}
+
+priv fn cli_inspect(path: str) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    let limits = ModelLimits.mvp()
+    let model_bytes = cli_read(path, limits.wire.max_message_bytes)?
+    let model = try {
+        inspect_model(model_bytes.view_of(), limits)?
+    } catch {
+        error => fail .Model { error: error },
+    }
+    cli_emit(cli_encode_inspection(model)?, .None)?
+}
+
+priv fn cli_run(model_path: str, input_path: str, output_path: Option<str>) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if model_path == "-" && input_path == "-" {
+        fail .Usage { reason: "model and input JSON cannot both use stdin" }
+    }
+    let limits = ModelLimits.mvp()
+    let model_bytes = cli_read(model_path, limits.wire.max_message_bytes)?
+    let model = try {
+        inspect_model(model_bytes.view_of(), limits)?
+    } catch {
+        error => fail .Model { error: error },
+    }
+    let input_bytes = cli_read(input_path, CLI_MAX_JSON_BYTES)?
+    let outputs = cli_execute_model(move model, input_bytes.view_of(), limits)?
+    cli_emit(cli_encode_outputs(outputs.view_of())?, output_path)?
+}
+
+priv fn cli_usage() -> str {
+    "Usage:\n  bloodrt inspect MODEL.onnx --json\n  bloodrt run MODEL.onnx --inputs INPUTS.json [--output OUTPUTS.json]\n  bloodrt --version\nUse - for one input stream or for stdout output."
+}
+
+priv fn cli_dispatch(args: [str]) -> () needs { std.sys.Fs, std.sys.Stdio } fails { CliError } {
+    if args.len() == 1 {
+        if args[0] == "--version" || args[0] == "version" {
+            cli_emit("bloodrt $CLI_VERSION", .None)?
+            return
+        }
+        if args[0] == "--help" || args[0] == "-h" {
+            cli_emit(cli_usage(), .None)?
+            return
+        }
+    }
+    if args.len() == 3 && args[0] == "inspect" && args[2] == "--json" {
+        cli_inspect(args[1])?
+        return
+    }
+    if args.len() == 4 && args[0] == "run" && args[2] == "--inputs" {
+        cli_run(args[1], args[3], .None)?
+        return
+    }
+    if args.len() == 6 && args[0] == "run" && args[2] == "--inputs" && args[4] == "--output" {
+        cli_run(args[1], args[3], .Some(args[5].clone()))?
+        return
+    }
+    fail .Usage { reason: cli_usage() }
+}
+
+pub fn cli_main() -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } {
+    let args = std.os.args()
+    let result: Result<(), CliError> = try {
+        .Ok(cli_dispatch(args)?)
+    } catch {
+        error => .Err(error),
+    }
+    match result {
+        .Ok(()) => 0,
+        .Err(error) => {
+            let message = std.text.show(error)
+            std.sys.Stdio.eprintln("bloodrt: $message")
+            2
+        },
+    }
+}

@@ -1,0 +1,197 @@
+namespace bloodrt
+
+priv fn benchmark_spec(name: str, shape: [u64]) -> TensorSpec {
+    TensorSpec { name: name.clone(), dtype: .Float32, shape: shape.to_vec() }
+}
+
+priv fn benchmark_node(name: str, op_type: str, inputs: [str], outputs: [str], attributes: [AttributeInfo]) -> NodeInfo {
+    NodeInfo {
+        name: name.clone(),
+        domain: "",
+        op_type: op_type.clone(),
+        inputs: inputs.to_vec(),
+        outputs: outputs.to_vec(),
+        attributes: attributes.to_vec(),
+    }
+}
+
+priv fn benchmark_initializer(name: str, shape: [u64], values: [f32]) -> InitializerInfo {
+    InitializerInfo {
+        spec: benchmark_spec(name, shape),
+        byte_len: values.len() * 4,
+        float_values: values.to_vec(),
+        int64_values: [],
+    }
+}
+
+priv fn benchmark_model(name: str, inputs: [TensorSpec], outputs: [TensorSpec], nodes: [NodeInfo], initializers: [InitializerInfo]) -> ModelInfo {
+    ModelInfo {
+        ir_version: 7,
+        producer_name: "bloodrt-benchmark",
+        producer_version: "0.1.0",
+        domain: "",
+        model_version: 0,
+        opset_domain: "",
+        opset_version: 13,
+        graph_name: name.clone(),
+        inputs: inputs.to_vec(),
+        outputs: outputs.to_vec(),
+        value_info: [],
+        nodes: nodes.to_vec(),
+        initializers: initializers.to_vec(),
+        metadata_props: [],
+        decoded_fields: 0,
+    }
+}
+
+priv fn benchmark_mlp_model() -> ModelInfo {
+    let softmax = benchmark_node("softmax", "Softmax", ["A2"], ["Y"], [])
+    softmax.attributes = [AttributeInfo {
+        name: "axis",
+        kind: .Int,
+        float_value: 0.0,
+        int_value: 1,
+        ints: [],
+        tensor: .None,
+    }].to_vec()
+    benchmark_model(
+        "benchmark-mlp",
+        [benchmark_spec("X", [1, 3])],
+        [benchmark_spec("Y", [1, 2])],
+        [
+            benchmark_node("matmul1", "MatMul", ["X", "W1"], ["Z1"], []),
+            benchmark_node("bias1", "Add", ["Z1", "B1"], ["A1"], []),
+            benchmark_node("relu", "Relu", ["A1"], ["H"], []),
+            benchmark_node("matmul2", "MatMul", ["H", "W2"], ["Z2"], []),
+            benchmark_node("bias2", "Add", ["Z2", "B2"], ["A2"], []),
+            softmax,
+        ],
+        [
+            benchmark_initializer("W1", [3, 4], [0.2, -0.3, 0.4, 0.1, 0.5, 0.2, -0.1, 0.7, -0.4, 0.6, 0.3, -0.2]),
+            benchmark_initializer("B1", [4], [0.1, -0.2, 0.05, 0.3]),
+            benchmark_initializer("W2", [4, 2], [0.3, -0.6, 0.2, 0.4, -0.5, 0.1, 0.7, -0.2]),
+            benchmark_initializer("B2", [2], [0.05, -0.15]),
+        ],
+    )
+}
+
+priv fn benchmark_matmul_model(m: u64, k: u64, n: u64) -> ModelInfo {
+    let right = Vec.filled<f32>(k * n, 1.0)
+    benchmark_model(
+        "benchmark-matmul-${m}x${k}x${n}",
+        [benchmark_spec("A", [m, k])],
+        [benchmark_spec("Y", [m, n])],
+        [benchmark_node("matmul", "MatMul", ["A", "B"], ["Y"], [])],
+        [benchmark_initializer("B", [k, n], right.view_of())],
+    )
+}
+
+priv fn benchmark_session_run(mut bencher: std.perf.Bencher, move model: ModelInfo, input: NamedTensor, bytes_per_iter: u64) -> u64 fails { OnnxError } {
+    bencher.set_bytes_per_iter(bytes_per_iter)
+    let session = Session.new(move model, ModelLimits.mvp())?
+    let peak_live_bytes = 0u64
+    let run_error: Option<OnnxError> = .None
+    loop {
+        if run_error is .Some(_) { break }
+        if !bencher.step() { break }
+        let result: Result<Vec<NamedTensor>, OnnxError> = try {
+            .Ok(Session.run(mut session, [input])?)
+        } catch {
+            error => .Err(error),
+        }
+        match result {
+            .Ok(outputs) => {
+                if outputs.len() != 1 {
+                    run_error = .Some(.InvalidModel { at: 0, reason: "benchmark output count changed" })
+                } else if outputs[0].float_values.is_empty() {
+                    run_error = .Some(.InvalidModel { at: 0, reason: "benchmark output is empty" })
+                } else if outputs[0].float_values[0] < 0.0 {
+                    run_error = .Some(.InvalidModel { at: 0, reason: "benchmark output is negative" })
+                } else {
+                    let current_peak = Session.peak_live_tensor_bytes(session)
+                    if current_peak > peak_live_bytes {
+                        peak_live_bytes = current_peak
+                    }
+                }
+            }
+            .Err(error) => run_error = .Some(error),
+        }
+    }
+    Session.close(move session)?
+    if run_error is .Some(error) { fail error }
+    peak_live_bytes
+}
+
+priv fn benchmark_run_or_sentinel(mut bencher: std.perf.Bencher, move model: ModelInfo, input: NamedTensor, bytes_per_iter: u64) -> u64 {
+    let result: Result<u64, OnnxError> = try {
+        .Ok(benchmark_session_run(mut bencher, move model, input, bytes_per_iter)?)
+    } catch {
+        error => .Err(error),
+    }
+    match result {
+        .Ok(value) => value,
+        .Err(_error) => std.u64.MAX,
+    }
+}
+
+priv fn benchmark_matmul(mut bencher: std.perf.Bencher, m: u64, k: u64, n: u64) -> u64 {
+    let input_values = Vec.filled<f32>(m * k, 1.0)
+    let input = NamedTensor {
+        name: "A",
+        dtype: .Float32,
+        shape: [m, k].to_vec(),
+        float_values: input_values,
+        int64_values: [],
+    }
+    let bytes_per_iter = (m * k + k * n + m * n) * 4
+    benchmark_run_or_sentinel(mut bencher, benchmark_matmul_model(m, k, n), input, bytes_per_iter)
+}
+
+pub fn bench_mlp_model_to_session(mut bencher: std.perf.Bencher) -> u64 {
+    bencher.set_bytes_per_iter(104)
+    let peak_live_bytes = 0u64
+    loop {
+        if !bencher.step() { break }
+        let created: Result<Session, OnnxError> = try {
+            .Ok(Session.new(benchmark_mlp_model(), ModelLimits.mvp())?)
+        } catch {
+            error => .Err(error),
+        }
+        let .Ok(session) = created else { return 0 }
+        let current_peak = Session.peak_live_tensor_bytes(session)
+        if current_peak > peak_live_bytes {
+            peak_live_bytes = current_peak
+        }
+        let closed: Result<(), OnnxError> = try {
+            Session.close(move session)?
+            .Ok(())
+        } catch {
+            error => .Err(error),
+        }
+        if closed.is_err() { return 0 }
+    }
+    peak_live_bytes
+}
+
+pub fn bench_mlp_warm_session(mut bencher: std.perf.Bencher) -> u64 {
+    let input = NamedTensor {
+        name: "X",
+        dtype: .Float32,
+        shape: [1u64, 3u64].to_vec(),
+        float_values: [0.2f32, -0.5, 1.0].to_vec(),
+        int64_values: [],
+    }
+    benchmark_run_or_sentinel(mut bencher, benchmark_mlp_model(), input, 20)
+}
+
+pub fn bench_matmul_8x8x8(mut bencher: std.perf.Bencher) -> u64 {
+    benchmark_matmul(mut bencher, 8, 8, 8)
+}
+
+pub fn bench_matmul_32x64x32(mut bencher: std.perf.Bencher) -> u64 {
+    benchmark_matmul(mut bencher, 32, 64, 32)
+}
+
+pub fn bench_matmul_64x128x64(mut bencher: std.perf.Bencher) -> u64 {
+    benchmark_matmul(mut bencher, 64, 128, 64)
+}

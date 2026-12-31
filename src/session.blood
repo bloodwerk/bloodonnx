@@ -1,0 +1,501 @@
+namespace bloodrt
+
+@derive(Eq, Show)
+pub struct NamedTensor {
+    pub name: str
+    pub dtype: DType
+    pub shape: Vec<u64>
+    pub float_values: Vec<f32>
+    pub int64_values: Vec<i64>
+}
+
+pub struct Session {
+    priv plan: GraphPlan
+    priv initializers: Vec<Option<Tensor>>
+    priv limits: ModelLimits
+    priv budget: Budget
+}
+
+priv fn session_resource_error(error: TensorError, limits: ModelLimits) -> OnnxError {
+    if error == .TensorTooLarge {
+        return .ResourceLimit { resource: "single tensor bytes", limit: limits.max_tensor_bytes }
+    }
+    if error == .LiveLimit {
+        return .ResourceLimit { resource: "live tensor bytes", limit: limits.max_live_tensor_bytes }
+    }
+    .Tensor { error: error }
+}
+
+priv fn session_input_error(error: TensorError, name: str, limits: ModelLimits) -> OnnxError {
+    if error == .TensorTooLarge || error == .LiveLimit {
+        return session_resource_error(error, limits)
+    }
+    .InvalidInput { name: name.clone(), reason: "input tensor storage does not match its shape or limits" }
+}
+
+priv fn session_initializer_error(error: TensorError, name: str, limits: ModelLimits) -> OnnxError {
+    if error == .TensorTooLarge || error == .LiveLimit {
+        return session_resource_error(error, limits)
+    }
+    .InvalidModel { at: 0, reason: "initializer storage is invalid for $name" }
+}
+
+priv fn session_runtime_error(move error: OnnxError, limits: ModelLimits) -> OnnxError {
+    if error is .Tensor { error: .TensorTooLarge } {
+        return .ResourceLimit { resource: "single tensor bytes", limit: limits.max_tensor_bytes }
+    }
+    if error is .Tensor { error: .LiveLimit } {
+        return .ResourceLimit { resource: "live tensor bytes", limit: limits.max_live_tensor_bytes }
+    }
+    error
+}
+
+priv fn session_release_values(move values: Vec<Option<Tensor>>, mut budget: Budget) -> () fails { OnnxError } {
+    for value in move values {
+        if value is .Some(tensor) {
+            try {
+                Tensor.release(move tensor, mut budget)?
+            } catch {
+                error => fail .Tensor { error: error },
+            }
+        }
+    }
+}
+
+priv fn session_tensor(values: [Option<Tensor>], initializers: [Option<Tensor>], id: ValueId, name: str) -> view Tensor from { values, initializers } fails { OnnxError } {
+    let index = id.index.to_u64()
+    if index >= values.len() || index >= initializers.len() {
+        fail .InvalidModel { at: 0, reason: "execution plan contains an out-of-range value ID" }
+    }
+    if values[index] is .Some(tensor) {
+        return tensor
+    }
+    if initializers[index] is .Some(tensor) {
+        return tensor
+    }
+    fail .InvalidModel { at: 0, reason: "execution plan reads an unavailable value $name" }
+}
+
+priv fn session_validate_input(input: view NamedTensor, spec: TensorSpec, limits: ModelLimits) -> () fails { OnnxError } {
+    if input.dtype != spec.dtype || input.shape != spec.shape {
+        fail .InvalidInput { name: input.name.clone(), reason: "input dtype or shape disagrees with the model" }
+    }
+    let count = try {
+        shape_elements(spec.shape, limits.max_rank)?
+    } catch {
+        error => fail .InvalidModel { at: 0, reason: "planned input shape is invalid" },
+    }
+    if spec.dtype == .Float32 {
+        if input.float_values.len() != count || input.int64_values.len() != 0 {
+            fail .InvalidInput { name: input.name.clone(), reason: "float32 input data length disagrees with its shape" }
+        }
+    } else if spec.dtype == .Int64 {
+        if input.int64_values.len() != count || input.float_values.len() != 0 {
+            fail .InvalidInput { name: input.name.clone(), reason: "int64 input data length disagrees with its shape" }
+        }
+    } else {
+        fail .InvalidInput { name: input.name.clone(), reason: "input dtype is unsupported" }
+    }
+}
+
+priv fn session_copy_output(name: str, tensor: view Tensor) -> NamedTensor {
+    if Tensor.dtype(tensor) == .Float32 {
+        return NamedTensor {
+            name: name.clone(),
+            dtype: .Float32,
+            shape: tensor.shape.view_of().to_vec(),
+            float_values: tensor.f32_values.view_of().to_vec(),
+            int64_values: [],
+        }
+    }
+    NamedTensor {
+        name: name.clone(),
+        dtype: .Int64,
+        shape: tensor.shape.view_of().to_vec(),
+        float_values: [],
+        int64_values: tensor.i64_values.view_of().to_vec(),
+    }
+}
+
+pub fn Session.new(move model: ModelInfo, limits: ModelLimits) -> Session fails { OnnxError } {
+    let plan = plan_model(model, limits)?
+    let tensor_limits = Limits {
+        max_rank: limits.max_rank,
+        max_tensor_bytes: limits.max_tensor_bytes,
+        max_live_bytes: limits.max_live_tensor_bytes,
+    }
+    let budget = Budget.new(tensor_limits)
+    let initializers: Vec<Option<Tensor>> = Vec.with_capacity<Option<Tensor>>(plan.values.len())
+    for _i in 0..plan.values.len() {
+        initializers.push(.None)
+    }
+    let build_error: Option<OnnxError> = try {
+        for i in 0..plan.initializers.len() {
+            let id = plan.initializers[i]
+            let initializer = model.initializers[i]
+            let tensor = if initializer.spec.dtype == .Float32 {
+                try {
+                    Tensor.from_f32(initializer.spec.shape, initializer.float_values, mut budget)?
+                } catch {
+                    error => fail session_initializer_error(error, initializer.spec.name, limits),
+                }
+            } else {
+                try {
+                    Tensor.from_i64(initializer.spec.shape, initializer.int64_values, mut budget)?
+                } catch {
+                    error => fail session_initializer_error(error, initializer.spec.name, limits),
+                }
+            }
+            initializers[id.index.to_u64()] = .Some(tensor)
+        }
+        .None
+    } catch {
+        error => .Some(error),
+    }
+    if build_error is .Some(error) {
+        session_release_values(move initializers, mut budget)?
+        fail error
+    }
+    Session { plan: plan, initializers: initializers, limits: limits, budget: budget }
+}
+
+priv fn session_execute(mut session: Session, inputs: [view NamedTensor], mut values: Vec<Option<Tensor>>) -> Vec<NamedTensor> fails { OnnxError } {
+    if inputs.len() != session.plan.inputs.len() {
+        fail .InvalidInput { name: "", reason: "input count disagrees with the model" }
+    }
+    let input_name_bytes = 0u64
+    for input in inputs {
+        input_name_bytes = try {
+            std.u64.checked_add(input_name_bytes, input.name.len())?
+        } catch {
+            _error => fail .ResourceLimit { resource: "input name bytes", limit: session.limits.wire.max_message_bytes },
+        }
+        if input_name_bytes > session.limits.wire.max_message_bytes {
+            fail .ResourceLimit { resource: "input name bytes", limit: session.limits.wire.max_message_bytes }
+        }
+    }
+    let seen = Vec.filled<bool>(session.plan.inputs.len(), false)
+    for input_index in 0..inputs.len() {
+        let input = inputs[input_index]
+        let input_id: Option<ValueId> = .None
+        let input_slot: u64 = 0
+        for slot in 0..session.plan.inputs.len() {
+            let candidate_id = session.plan.inputs[slot]
+            if session.plan.values[candidate_id.index.to_u64()].name == input.name {
+                input_id = .Some(candidate_id)
+                input_slot = slot
+                break
+            }
+        }
+        let .Some(id) = input_id else {
+            fail .InvalidInput { name: input.name.clone(), reason: "input name is not declared by the model" }
+        }
+        if seen[input_slot] {
+            fail .InvalidInput { name: input.name.clone(), reason: "input name is duplicated" }
+        }
+        seen[input_slot] = true
+        let spec = session.plan.values[id.index.to_u64()]
+        session_validate_input(input, spec, session.limits)?
+        let tensor = if spec.dtype == .Float32 {
+            try {
+                Tensor.from_f32(spec.shape, input.float_values, mut session.budget)?
+            } catch {
+                error => fail session_input_error(error, input.name, session.limits),
+            }
+        } else {
+            try {
+                Tensor.from_i64(spec.shape, input.int64_values, mut session.budget)?
+            } catch {
+                error => fail session_input_error(error, input.name, session.limits),
+            }
+        }
+        values[id.index.to_u64()] = .Some(tensor)
+    }
+    for slot in 0..seen.len() {
+        if !seen[slot] {
+            let id = session.plan.inputs[slot]
+            let name = session.plan.values[id.index.to_u64()].name
+            fail .InvalidInput { name: name.clone(), reason: "required input is missing" }
+        }
+    }
+    for node in session.plan.nodes {
+        let node_inputs: Vec<Option<view Tensor>> = Vec.with_capacity<Option<view Tensor>>(node.inputs.len())
+        for input_id in node.inputs {
+            if input_id is .Some(id) {
+                node_inputs.push(.Some(session_tensor(values, session.initializers, id, node.name)?))
+            } else {
+                node_inputs.push(.None)
+            }
+        }
+        let output = try {
+            execute_cpu_operator(node, node_inputs, session.plan.values[node.output.index.to_u64()], session.limits.max_rank, mut session.budget)?
+        } catch {
+            error => fail session_runtime_error(move error, session.limits),
+        }
+        values[node.output.index.to_u64()] = .Some(output)
+    }
+    let output_bytes = 0u64
+    for id in session.plan.outputs {
+        let spec = session.plan.values[id.index.to_u64()]
+        let bytes = try {
+            tensor_byte_len(spec.dtype, spec.shape, session.limits.max_rank)?
+        } catch {
+            error => fail .Tensor { error: error },
+        }
+        output_bytes = try {
+            std.u64.checked_add(output_bytes, bytes)?
+        } catch {
+            _error => fail .ResourceLimit { resource: "output tensor bytes", limit: session.limits.max_live_tensor_bytes },
+        }
+    }
+    try {
+        Budget.check_live_reserve(session.budget, output_bytes)?
+    } catch {
+        error => fail session_resource_error(error, session.limits),
+    }
+    let outputs: Vec<NamedTensor> = Vec.with_capacity<NamedTensor>(session.plan.outputs.len())
+    for id in session.plan.outputs {
+        let spec = session.plan.values[id.index.to_u64()]
+        let tensor = session_tensor(values, session.initializers, id, spec.name)?
+        outputs.push(session_copy_output(spec.name, tensor))
+    }
+    outputs
+}
+
+pub fn Session.run(mut session: Session, inputs: [view NamedTensor]) -> Vec<NamedTensor> fails { OnnxError } {
+    let values: Vec<Option<Tensor>> = Vec.with_capacity<Option<Tensor>>(session.plan.values.len())
+    for _i in 0..session.plan.values.len() {
+        values.push(.None)
+    }
+    let result: Result<Vec<NamedTensor>, OnnxError> = try {
+        .Ok(session_execute(mut session, inputs, mut values)?)
+    } catch {
+        error => .Err(error),
+    }
+    session_release_values(move values, mut session.budget)?
+    match result {
+        .Ok(outputs) => outputs,
+        .Err(error) => fail error,
+    }
+}
+
+pub fn Session.close(move session: Session) -> () fails { OnnxError } {
+    session_release_values(move session.initializers, mut session.budget)?
+}
+
+
+pub fn Session.peak_live_tensor_bytes(session: Session) -> u64 {
+    Budget.peak_bytes(session.budget)
+}
+
+
+priv fn session_test_spec(name: str, dtype: DType, shape: [u64]) -> TensorSpec {
+    TensorSpec { name: name.clone(), dtype: dtype, shape: shape.to_vec() }
+}
+
+priv fn session_test_initializer(name: str, dtype: DType, shape: [u64], float_values: [f32], int64_values: [i64], byte_len: u64) -> InitializerInfo {
+    InitializerInfo {
+        spec: session_test_spec(name, dtype, shape),
+        byte_len: byte_len,
+        float_values: float_values.to_vec(),
+        int64_values: int64_values.to_vec(),
+    }
+}
+
+priv fn session_test_node(name: str, op_type: str, inputs: [str], outputs: [str]) -> NodeInfo {
+    NodeInfo {
+        name: name.clone(),
+        domain: "",
+        op_type: op_type.clone(),
+        inputs: inputs.to_vec(),
+        outputs: outputs.to_vec(),
+        attributes: [],
+    }
+}
+
+priv fn session_test_model(inputs: [TensorSpec], outputs: [TensorSpec], nodes: [NodeInfo], initializers: [InitializerInfo]) -> ModelInfo {
+    ModelInfo {
+        ir_version: 7,
+        producer_name: "session-test",
+        producer_version: "",
+        domain: "",
+        model_version: 0,
+        opset_domain: "",
+        opset_version: 13,
+        graph_name: "session-test",
+        inputs: inputs.to_vec(),
+        outputs: outputs.to_vec(),
+        value_info: [],
+        nodes: nodes.to_vec(),
+        initializers: initializers.to_vec(),
+        metadata_props: [],
+        decoded_fields: 0,
+    }
+}
+
+priv fn session_test_f32(name: str, shape: [u64], values: [f32]) -> NamedTensor {
+    NamedTensor { name: name.clone(), dtype: .Float32, shape: shape.to_vec(), float_values: values.to_vec(), int64_values: [] }
+}
+
+test "reusable session runs an MLP repeatedly with named typed outputs" {
+    let model = session_test_model(
+        [session_test_spec("X", .Float32, [1u64, 2u64])],
+        [session_test_spec("Y", .Float32, [1u64, 1u64])],
+        [
+            session_test_node("dense1", "Gemm", ["X", "W1", "B1"], ["H"]),
+            session_test_node("relu", "Relu", ["H"], ["R"]),
+            session_test_node("dense2", "Gemm", ["R", "W2", "B2"], ["Y"]),
+        ],
+        [
+            session_test_initializer("W1", .Float32, [2u64, 2u64], [1.0, 0.0, 0.0, 1.0], [], 16),
+            session_test_initializer("B1", .Float32, [2u64], [0.0, 0.0], [], 8),
+            session_test_initializer("W2", .Float32, [2u64, 1u64], [2.0, 3.0], [], 8),
+            session_test_initializer("B2", .Float32, [1u64], [1.0], [], 4),
+        ],
+    )
+    let limits = ModelLimits { max_live_tensor_bytes: 68, ..ModelLimits.mvp() }
+    let session = Session.new(model, limits)?
+    let input = session_test_f32("X", [1u64, 2u64], [1.0, 2.0])
+    let first = Session.run(mut session, [input])?
+    assert first.len() == 1
+    assert first[0].name == "Y" && first[0].dtype == .Float32
+    assert first[0].shape == [1u64, 1u64]
+    assert first[0].float_values[0] == 9.0
+    assert input.float_values[1] == 2.0
+
+    let second = Session.run(mut session, [input])?
+    assert second[0].name == "Y" && second[0].float_values[0] == 9.0
+    Session.close(move session)?
+}
+
+test "session supports passthrough inputs and initializer graph outputs" {
+    let passthrough_model = session_test_model(
+        [session_test_spec("X", .Float32, [2u64])],
+        [session_test_spec("X", .Float32, [2u64])],
+        [],
+        [],
+    )
+    let passthrough_limits = ModelLimits { max_live_tensor_bytes: 16, ..ModelLimits.mvp() }
+    let passthrough = Session.new(passthrough_model, passthrough_limits)?
+    let input = session_test_f32("X", [2u64], [4.0, -2.0])
+    let output = Session.run(mut passthrough, [input])?
+    assert Session.peak_live_tensor_bytes(passthrough) == 8
+    assert output.len() == 1 && output[0].name == "X"
+    assert output[0].shape == [2u64] && output[0].float_values == [4.0, -2.0]
+    Session.close(move passthrough)?
+
+    let initializer_model = session_test_model(
+        [],
+        [session_test_spec("W", .Int64, [2u64])],
+        [],
+        [session_test_initializer("W", .Int64, [2u64], [], [-7i64, 12i64], 16)],
+    )
+    let initializer_limits = ModelLimits { max_live_tensor_bytes: 32, ..ModelLimits.mvp() }
+    let initializer_session = Session.new(initializer_model, initializer_limits)?
+    let initializer_output = Session.run(mut initializer_session, [])?
+    assert initializer_output.len() == 1 && initializer_output[0].name == "W"
+    assert initializer_output[0].dtype == .Int64 && initializer_output[0].int64_values == [-7i64, 12i64]
+    Session.close(move initializer_session)?
+}
+
+test "session cleans partial inputs on failure and remains reusable" {
+    let model = session_test_model(
+        [session_test_spec("A", .Float32, [1u64]), session_test_spec("B", .Float32, [1u64])],
+        [session_test_spec("Y", .Float32, [1u64])],
+        [session_test_node("sum", "Add", ["A", "B"], ["Y"])],
+        [],
+    )
+    let limits = ModelLimits { max_live_tensor_bytes: 16, ..ModelLimits.mvp() }
+    let session = Session.new(model, limits)?
+    let good_a = session_test_f32("A", [1u64], [4.0])
+    let bad_b = NamedTensor { name: "B", dtype: .Int64, shape: [1u64].to_vec(), float_values: [], int64_values: [5i64].to_vec() }
+    let error: Option<OnnxError> = try {
+        let _ = Session.run(mut session, [good_a, bad_b])?
+        .None
+    } catch {
+        value => .Some(value),
+    }
+    assert error is .Some(.InvalidInput { .. })
+
+    let good_b = session_test_f32("B", [1u64], [5.0])
+    let output = Session.run(mut session, [good_a, good_b])?
+    assert output[0].name == "Y" && output[0].float_values[0] == 9.0
+    let repeated = Session.run(mut session, [good_a, good_b])?
+    assert repeated[0].float_values[0] == 9.0
+    Session.close(move session)?
+}
+
+
+test "session maps initializer and input live-byte exhaustion to resource errors" {
+    let initializer_model = session_test_model(
+        [],
+        [session_test_spec("W", .Float32, [2u64])],
+        [],
+        [session_test_initializer("W", .Float32, [2u64], [1.0, 2.0], [], 8)],
+    )
+    let initializer_limits = ModelLimits { max_live_tensor_bytes: 4, ..ModelLimits.mvp() }
+    let initializer_error: Option<OnnxError> = try {
+        let _ = Session.new(initializer_model, initializer_limits)?
+        .None
+    } catch {
+        value => .Some(value),
+    }
+    assert initializer_error
+        == Option.Some(.ResourceLimit { resource: "live tensor bytes", limit: 4 })
+
+    let input_model = session_test_model(
+        [session_test_spec("X", .Float32, [2u64])],
+        [session_test_spec("X", .Float32, [2u64])],
+        [],
+        [],
+    )
+    let input_limits = ModelLimits { max_live_tensor_bytes: 4, ..ModelLimits.mvp() }
+    let input_session = Session.new(input_model, input_limits)?
+    let input = session_test_f32("X", [2u64], [1.0, 2.0])
+    let input_error: Option<OnnxError> = try {
+        let _ = Session.run(mut input_session, [input])?
+        .None
+    } catch {
+        value => .Some(value),
+    }
+    assert input_error == Option.Some(.ResourceLimit { resource: "live tensor bytes", limit: 4 })
+    Session.close(move input_session)?
+}
+
+test "session preflights output copies and input-name bytes" {
+    let output_model = session_test_model(
+        [session_test_spec("X", .Float32, [2u64])],
+        [session_test_spec("X", .Float32, [2u64])],
+        [],
+        [],
+    )
+    let output_limits = ModelLimits { max_live_tensor_bytes: 12, ..ModelLimits.mvp() }
+    let output_session = Session.new(output_model, output_limits)?
+    let output_input = session_test_f32("X", [2u64], [1.0, 2.0])
+    let output_error: Option<OnnxError> = try {
+        let _ = Session.run(mut output_session, [output_input])?
+        .None
+    } catch {
+        value => .Some(value),
+    }
+    assert output_error == Option.Some(.ResourceLimit { resource: "live tensor bytes", limit: 12 })
+    Session.close(move output_session)?
+
+    let name_model = session_test_model(
+        [session_test_spec("X", .Float32, [1u64])],
+        [session_test_spec("X", .Float32, [1u64])],
+        [],
+        [],
+    )
+    let name_limits = ModelLimits { wire: WireLimits { max_message_bytes: 0 }, ..ModelLimits.mvp() }
+    let name_session = Session.new(name_model, name_limits)?
+    let name_input = session_test_f32("X", [1u64], [1.0])
+    let name_error: Option<OnnxError> = try {
+        let _ = Session.run(mut name_session, [name_input])?
+        .None
+    } catch {
+        value => .Some(value),
+    }
+    assert name_error == Option.Some(.ResourceLimit { resource: "input name bytes", limit: 0 })
+    Session.close(move name_session)?
+}

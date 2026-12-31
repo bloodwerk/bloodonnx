@@ -1,0 +1,64 @@
+namespace bloodrt
+
+test "BloodRT smoke test" {
+    assert true
+}
+
+
+test "CLI preserves exact int64 decimal strings in JSON" {
+    let value = std.json.Value.parse("{\"dtype\":\"int64\",\"shape\":[2],\"data\":[\"9223372036854775807\",\"-9223372036854775808\"]}")?
+    let spec = TensorSpec { name: "I", dtype: .Int64, shape: [2u64].to_vec() }
+    let tensor = cli_input_tensor("I", value, spec, ModelLimits.mvp())?
+    assert tensor.int64_values[0] == 9_223_372_036_854_775_807i64
+    assert tensor.int64_values[1] == -9_223_372_036_854_775_808i64
+    let encoded = cli_encode_outputs([tensor])?
+    assert encoded.contains("\"9223372036854775807\"")
+    assert encoded.contains("\"-9223372036854775808\"")
+}
+
+test "CLI rejects numeric int64 and nonfinite float input values" {
+    let int64_value = std.json.Value.parse("{\"dtype\":\"int64\",\"shape\":[1],\"data\":[9007199254740993]}")?
+    let int64_spec = TensorSpec { name: "I", dtype: .Int64, shape: [1u64].to_vec() }
+    let int64_error: Option<CliError> = try {
+        let _ = cli_input_tensor("I", int64_value, int64_spec, ModelLimits.mvp())?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+    assert int64_error is .Some(.InvalidInput { .. })
+
+    let float_value = std.json.Value.parse("{\"dtype\":\"float32\",\"shape\":[1],\"data\":[1e100]}")?
+    let float_spec = TensorSpec { name: "F", dtype: .Float32, shape: [1u64].to_vec() }
+    let float_error: Option<CliError> = try {
+        let _ = cli_input_tensor("F", float_value, float_spec, ModelLimits.mvp())?
+        .None
+    } catch {
+        error => .Some(error),
+    }
+    assert float_error is .Some(.InvalidInput { .. })
+}
+
+
+test "CLI rejects nonfinite float output values" {
+    let tensor = NamedTensor { name: "F", dtype: .Float32, shape: [1u64].to_vec(), float_values: [std.f32.INFINITY].to_vec(), int64_values: [] }
+    let error: Option<CliError> = try {
+        let _ = cli_encode_outputs([tensor])?
+        .None
+    } catch {
+        value => .Some(value),
+    }
+    assert error is .Some(.InvalidInput { .. })
+}
+
+
+test "CLI output byte guard enforces the exact configured boundary" {
+    cli_guard_output(CLI_MAX_JSON_BYTES, 0)?
+    let error: Option<CliError> = try {
+        cli_guard_output(CLI_MAX_JSON_BYTES, 1)?
+        .None
+    } catch {
+        value => .Some(value),
+    }
+    assert error
+        is .Some(.ResourceLimit { resource: "JSON output bytes", limit: CLI_MAX_JSON_BYTES })
+}

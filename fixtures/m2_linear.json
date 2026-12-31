@@ -1,0 +1,85 @@
+{
+  "domain": "org.bloodrt.fixture",
+  "graph_name": "m2-linear",
+  "initializers": [
+    {
+      "dtype": 1,
+      "name": "W",
+      "raw_bytes": 24,
+      "shape": [
+        3,
+        2
+      ]
+    },
+    {
+      "dtype": 1,
+      "name": "B",
+      "raw_bytes": 8,
+      "shape": [
+        2
+      ]
+    }
+  ],
+  "inputs": [
+    {
+      "dtype": 1,
+      "name": "X",
+      "shape": [
+        2,
+        3
+      ]
+    }
+  ],
+  "ir_version": 7,
+  "metadata_props": [
+    {
+      "key": "fixture",
+      "value": "m2"
+    }
+  ],
+  "model_version": 1,
+  "nodes": [
+    {
+      "domain": "",
+      "inputs": [
+        "X",
+        "W"
+      ],
+      "name": "matmul",
+      "op_type": "MatMul",
+      "outputs": [
+        "Z"
+      ]
+    },
+    {
+      "domain": "",
+      "inputs": [
+        "Z",
+        "B"
+      ],
+      "name": "bias",
+      "op_type": "Add",
+      "outputs": [
+        "Y"
+      ]
+    }
+  ],
+  "opsets": [
+    {
+      "domain": "",
+      "version": 13
+    }
+  ],
+  "outputs": [
+    {
+      "dtype": 1,
+      "name": "Y",
+      "shape": [
+        2,
+        2
+      ]
+    }
+  ],
+  "producer_name": "bloodrt-fixture",
+  "producer_version": "0.1.0"
+}

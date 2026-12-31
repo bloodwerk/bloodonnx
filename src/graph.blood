@@ -1,0 +1,705 @@
+namespace bloodrt
+
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct ValueId {
+    pub index: u32
+}
+
+@derive(Copy, Eq, Show)
+pub enum OperatorKind {
+    Add
+    Sub
+    Mul
+    Div
+    MatMul
+    Gemm
+    Relu
+    Sigmoid
+    Identity
+    Reshape
+    Transpose
+    Constant
+    Softmax
+}
+
+@derive(Eq, Show)
+pub enum OperatorAttributes {
+    None
+    Gemm { alpha: f32, beta: f32, trans_a: bool, trans_b: bool }
+    Transpose { perm: Vec<u64> }
+    Softmax { axis: u64 }
+    Constant { value_spec: TensorSpec, float_values: Vec<f32>, int64_values: Vec<i64> }
+}
+
+@derive(Eq, Show)
+pub struct PlannedNode {
+    pub source_index: u32
+    pub name: str
+    pub domain: str
+    pub op_type: str
+    pub operator: OperatorKind
+    pub version: i64
+    pub inputs: Vec<Option<ValueId>>
+    pub output: ValueId
+    pub attributes: OperatorAttributes
+}
+
+@derive(Eq, Show)
+pub struct GraphPlan {
+    pub graph_name: str
+    pub opset_domain: str
+    pub opset_version: i64
+    pub values: Vec<TensorSpec>
+    pub inputs: Vec<ValueId>
+    pub initializers: Vec<ValueId>
+    pub outputs: Vec<ValueId>
+    pub nodes: Vec<PlannedNode>
+}
+
+@derive(Eq, Ord)
+priv struct NameIndex {
+    name: str
+    index: u32
+}
+
+priv struct PlanValue {
+    spec: TensorSpec
+    has_spec: bool
+    producer: Option<u32>
+    int64_values: Vec<i64>
+    static_int64: bool
+}
+
+priv struct ResolvedNode {
+    source_index: u32
+    version: i64
+    operator: OperatorKind
+    inputs: Vec<Option<ValueId>>
+    output: ValueId
+}
+
+priv struct NodeInference {
+    spec: TensorSpec
+    int64_values: Vec<i64>
+    static_int64: bool
+    attributes: OperatorAttributes
+}
+
+priv fn copy_spec(spec: TensorSpec) -> TensorSpec {
+    TensorSpec { name: spec.name.clone(), dtype: spec.dtype, shape: spec.shape.view_of().to_vec() }
+}
+
+priv fn graph_invalid(reason: str) -> OnnxError {
+    .InvalidModel { at: 0, reason: reason.clone() }
+}
+
+priv fn standard_domain(domain: str) -> bool {
+    domain.is_empty() || domain == "ai.onnx"
+}
+
+priv fn node_label(node: NodeInfo) -> str {
+    if node.name.is_empty() { node.op_type.clone() } else { node.name.clone() }
+}
+
+priv fn resolve_operator(domain: str, op_type: str, opset_version: i64) -> (OperatorKind, i64) fails { OnnxError } {
+    if !standard_domain(domain) {
+        fail .UnsupportedOperator { domain: domain.clone(), op_type: op_type.clone(), version: opset_version }
+    }
+    if opset_version != 13 {
+        fail .UnsupportedVersion { component: "opset", version: opset_version }
+    }
+    match op_type {
+        "Add" => (OperatorKind.Add, 13),
+        "Sub" => (OperatorKind.Sub, 13),
+        "Mul" => (OperatorKind.Mul, 13),
+        "Div" => (OperatorKind.Div, 13),
+        "MatMul" => (OperatorKind.MatMul, 13),
+        "Gemm" => (OperatorKind.Gemm, 13),
+        "Relu" => (OperatorKind.Relu, 13),
+        "Sigmoid" => (OperatorKind.Sigmoid, 13),
+        "Identity" => (OperatorKind.Identity, 13),
+        "Reshape" => (OperatorKind.Reshape, 13),
+        "Transpose" => (OperatorKind.Transpose, 13),
+        "Constant" => (OperatorKind.Constant, 13),
+        "Softmax" => (OperatorKind.Softmax, 13),
+        _ => fail .UnsupportedOperator { domain: domain.clone(), op_type: op_type.clone(), version: opset_version },
+    }
+}
+
+priv fn expected_inputs(operator: OperatorKind) -> u64 {
+    match operator {
+        .Add | .Sub | .Mul | .Div | .MatMul => 2,
+        .Gemm => 2,
+        .Relu | .Sigmoid | .Identity | .Transpose | .Softmax => 1,
+        .Reshape => 2,
+        .Constant => 0,
+    }
+}
+
+priv fn validate_node(node: NodeInfo, operator: OperatorKind) -> () fails { OnnxError } {
+    let input_count = node.inputs.len()
+    let expected = expected_inputs(operator)
+    if operator == .Gemm {
+        if input_count < expected || input_count > expected + 1 {
+            fail graph_invalid("operator input count does not match schema")
+        }
+    } else if input_count != expected {
+        fail graph_invalid("operator input count does not match schema")
+    }
+    if node.outputs.len() != 1 {
+        fail graph_invalid("operator output count does not match schema")
+    }
+    for i in 0..node.outputs.len() {
+        if node.outputs[i].is_empty() {
+            fail graph_invalid("operator output name is empty")
+        }
+    }
+    for i in 0..node.attributes.len() {
+        if node.attributes[i].name.is_empty() {
+            fail graph_invalid("operator attribute name is empty")
+        }
+        for j in 0..i {
+            if node.attributes[i].name == node.attributes[j].name {
+                fail graph_invalid("duplicate operator attribute")
+            }
+        }
+        let name = node.attributes[i].name
+        let kind = node.attributes[i].kind
+        let allowed = if operator == .Gemm {
+            (name == "alpha" && kind == .Float) ||
+            (name == "beta" && kind == .Float) ||
+            (name == "transA" && kind == .Int) ||
+            (name == "transB" && kind == .Int)
+        } else if operator == .Transpose {
+            name == "perm" && kind == .Ints
+        } else if operator == .Softmax {
+            name == "axis" && kind == .Int
+        } else if operator == .Constant {
+            name == "value" && kind == .Tensor
+        } else {
+            false
+        }
+        if !allowed {
+            fail .UnsupportedFeature { feature: "operator attribute" }
+        }
+        if operator == .Gemm && (name == "transA" || name == "transB") {
+            let flag = node.attributes[i].int_value
+            if flag != 0 && flag != 1 {
+                fail graph_invalid("Gemm transpose attributes must be zero or one")
+            }
+        }
+    }
+    if operator == .Constant {
+        if node.attributes.len() != 1 {
+            fail graph_invalid("Constant requires exactly one dense value attribute")
+        }
+    }
+}
+
+priv fn find_value(bindings: [NameIndex], name: str) -> Option<ValueId> {
+    let low: u64 = 0
+    let high: u64 = bindings.len()
+    while low < high {
+        let mid = low + (high - low) / 2
+        if bindings[mid].name == name {
+            return .Some(ValueId { index: bindings[mid].index })
+        }
+        if bindings[mid].name < name {
+            low = mid + 1
+        } else {
+            high = mid
+        }
+    }
+    .None
+}
+
+
+priv fn spec_matches(actual: TensorSpec, declared: TensorSpec) -> bool {
+    actual.dtype == declared.dtype && actual.shape == declared.shape
+}
+
+priv fn validate_spec(spec: TensorSpec, node: str, limits: ModelLimits) -> () fails { OnnxError } {
+    let byte_len = try {
+        tensor_byte_len(spec.dtype, spec.shape, limits.max_rank)?
+    } catch {
+        _error => fail .InvalidShape { node: node.clone(), reason: "tensor shape exceeds limits" },
+    }
+    if byte_len > limits.max_tensor_bytes {
+        fail .ResourceLimit { resource: "inferred tensor bytes", limit: limits.max_tensor_bytes }
+    }
+}
+
+priv fn input_spec(values: [PlanValue], inputs: [Option<ValueId>], index: u64, node: str) -> TensorSpec fails { OnnxError } {
+    let .Some(id) = inputs[index] else { fail graph_invalid("required operator input is absent") }
+    let value_index = id.index.to_u64()
+    if !values[value_index].has_spec {
+        fail .InvalidShape { node: node.clone(), reason: "input shape was not inferred" }
+    }
+    copy_spec(values[value_index].spec)
+}
+
+priv fn read_float_attribute(node: NodeInfo, name: str, default: f32) -> f32 {
+    for i in 0..node.attributes.len() {
+        if node.attributes[i].name == name {
+            return node.attributes[i].float_value
+        }
+    }
+    default
+}
+
+priv fn read_int_attribute(node: NodeInfo, name: str, default: i64) -> i64 {
+    for i in 0..node.attributes.len() {
+        if node.attributes[i].name == name {
+            return node.attributes[i].int_value
+        }
+    }
+    default
+}
+
+priv fn read_ints_attribute(node: NodeInfo, name: str) -> Option<Vec<i64>> {
+    for i in 0..node.attributes.len() {
+        if node.attributes[i].name == name {
+            return .Some(node.attributes[i].ints.view_of().to_vec())
+        }
+    }
+    .None
+}
+
+priv fn read_tensor_attribute(node: NodeInfo, name: str) -> Option<InitializerInfo> {
+    for i in 0..node.attributes.len() {
+        if node.attributes[i].name == name {
+            let .Some(value) = node.attributes[i].tensor else { return .None }
+            return .Some(InitializerInfo {
+                spec: copy_spec(value.spec),
+                byte_len: value.byte_len,
+                float_values: value.float_values.view_of().to_vec(),
+                int64_values: value.int64_values.view_of().to_vec(),
+            })
+        }
+    }
+    .None
+}
+
+priv fn broadcast_inference(a: [u64], b: [u64], node: str, limits: ModelLimits) -> Vec<u64> fails { OnnxError } {
+    try {
+        broadcast_shape(a, b, limits.max_rank)?
+    } catch {
+        _error => fail .InvalidShape { node: node.clone(), reason: "input shapes are not broadcastable" },
+    }
+}
+
+priv fn matmul_shape(a: [u64], b: [u64], node: str, limits: ModelLimits) -> Vec<u64> fails { OnnxError } {
+    if a.is_empty() || b.is_empty() {
+        fail .InvalidShape { node: node.clone(), reason: "MatMul does not accept scalar inputs" }
+    }
+    let a_vector = a.len() == 1
+    let b_vector = b.len() == 1
+    let a_work: Vec<u64> = []
+    let b_work: Vec<u64> = []
+    if a_vector {
+        a_work.push(1)
+        a_work.push(a[0])
+    } else {
+        for dim in a { a_work.push(dim) }
+    }
+    if b_vector {
+        b_work.push(b[0])
+        b_work.push(1)
+    } else {
+        for dim in b { b_work.push(dim) }
+    }
+    let a_rank = a_work.len()
+    let b_rank = b_work.len()
+    let a_inner = a_work[a_rank - 1]
+    let b_inner = b_work[b_rank - 2]
+    if a_inner != b_inner {
+        fail .InvalidShape { node: node.clone(), reason: "MatMul inner dimensions do not match" }
+    }
+    let a_batch = a_work.slice(0, a_rank - 2)
+    let b_batch = b_work.slice(0, b_rank - 2)
+    let batch = broadcast_inference(a_batch, b_batch, node, limits)?
+    let output: Vec<u64> = batch.view_of().to_vec()
+    if !a_vector { output.push(a_work[a_rank - 2]) }
+    if !b_vector { output.push(b_work[b_rank - 1]) }
+    if output.len() > limits.max_rank {
+        fail .InvalidShape { node: node.clone(), reason: "MatMul output rank exceeds limit" }
+    }
+    output
+}
+
+priv fn gemm_shape(a: [u64], b: [u64], c: Option<TensorSpec>, trans_a: bool, trans_b: bool, node: str, limits: ModelLimits) -> Vec<u64> fails { OnnxError } {
+    if a.len() != 2 || b.len() != 2 {
+        fail .InvalidShape { node: node.clone(), reason: "Gemm inputs A and B must have rank two" }
+    }
+    let m = if trans_a { a[1] } else { a[0] }
+    let k_a = if trans_a { a[0] } else { a[1] }
+    let k_b = if trans_b { b[1] } else { b[0] }
+    let n = if trans_b { b[0] } else { b[1] }
+    if k_a != k_b {
+        fail .InvalidShape { node: node.clone(), reason: "Gemm inner dimensions do not match" }
+    }
+    if c is .Some(c_spec) {
+        if c_spec.shape.len() > 2 {
+            fail .InvalidShape { node: node.clone(), reason: "Gemm C rank exceeds output rank" }
+        }
+        let offset = 2 - c_spec.shape.len()
+        for i in 0..c_spec.shape.len() {
+            let c_dim = c_spec.shape[i]
+            let out_dim = if i + offset == 0 { m } else { n }
+            if c_dim != 1 && c_dim != out_dim {
+                fail .InvalidShape { node: node.clone(), reason: "Gemm C is not unidirectionally broadcastable" }
+            }
+        }
+    }
+    let shape: Vec<u64> = [m, n].to_vec()
+    shape
+}
+
+priv fn infer_node(node: NodeInfo, operator: OperatorKind, inputs: [Option<ValueId>], values: [PlanValue], limits: ModelLimits) -> NodeInference fails { OnnxError } {
+    let label = node_label(node)
+    let output_name = node.outputs[0].clone()
+    let empty_values: Vec<i64> = []
+    if operator == .Add || operator == .Sub || operator == .Mul || operator == .Div {
+        let a = input_spec(values, inputs, 0, label)?
+        let b = input_spec(values, inputs, 1, label)?
+        if a.dtype != .Float32 || b.dtype != .Float32 {
+            fail .UnsupportedType { op_type: node.op_type.clone() }
+        }
+        let shape = broadcast_inference(a.shape, b.shape, label, limits)?
+        let spec = TensorSpec { name: output_name, dtype: .Float32, shape: shape }
+        validate_spec(spec, label, limits)?
+        return NodeInference { spec: spec, int64_values: empty_values, static_int64: false, attributes: .None }
+    }
+    if operator == .MatMul {
+        let a = input_spec(values, inputs, 0, label)?
+        let b = input_spec(values, inputs, 1, label)?
+        if a.dtype != .Float32 || b.dtype != .Float32 {
+            fail .UnsupportedType { op_type: node.op_type.clone() }
+        }
+        let shape = matmul_shape(a.shape, b.shape, label, limits)?
+        let spec = TensorSpec { name: output_name, dtype: .Float32, shape: shape }
+        validate_spec(spec, label, limits)?
+        return NodeInference { spec: spec, int64_values: empty_values, static_int64: false, attributes: .None }
+    }
+    if operator == .Gemm {
+        let a = input_spec(values, inputs, 0, label)?
+        let b = input_spec(values, inputs, 1, label)?
+        if a.dtype != .Float32 || b.dtype != .Float32 {
+            fail .UnsupportedType { op_type: node.op_type.clone() }
+        }
+        let alpha = read_float_attribute(node, "alpha", 1.0)
+        let beta = read_float_attribute(node, "beta", 1.0)
+        let trans_a = read_int_attribute(node, "transA", 0) != 0
+        let trans_b = read_int_attribute(node, "transB", 0) != 0
+        let c: Option<TensorSpec> = if inputs.len() == 3 && inputs[2] is .Some(_) {
+            let c_spec = input_spec(values, inputs, 2, label)?
+            if c_spec.dtype != .Float32 { fail .UnsupportedType { op_type: node.op_type.clone() } }
+            Option.Some(c_spec)
+        } else { Option.None }
+        let shape = gemm_shape(a.shape, b.shape, c, trans_a, trans_b, label, limits)?
+        let spec = TensorSpec { name: output_name, dtype: .Float32, shape: shape }
+        validate_spec(spec, label, limits)?
+        return NodeInference {
+            spec: spec,
+            int64_values: empty_values,
+            static_int64: false,
+            attributes: .Gemm { alpha: alpha, beta: beta, trans_a: trans_a, trans_b: trans_b },
+        }
+    }
+    if operator == .Relu || operator == .Sigmoid {
+        let input = input_spec(values, inputs, 0, label)?
+        if input.dtype != .Float32 { fail .UnsupportedType { op_type: node.op_type.clone() } }
+        let spec = TensorSpec { name: output_name, dtype: .Float32, shape: input.shape.view_of().to_vec() }
+        validate_spec(spec, label, limits)?
+        return NodeInference { spec: spec, int64_values: empty_values, static_int64: false, attributes: .None }
+    }
+    if operator == .Identity {
+        let .Some(input_id) = inputs[0] else { fail graph_invalid("required Identity input is absent") }
+        let input = input_spec(values, inputs, 0, label)?
+        let static_int64 = input.dtype == .Int64 && values[input_id.index.to_u64()].static_int64
+        let int64_values = if static_int64 { values[input_id.index.to_u64()].int64_values.view_of().to_vec() } else { empty_values }
+        let spec = TensorSpec { name: output_name, dtype: input.dtype, shape: input.shape.view_of().to_vec() }
+        validate_spec(spec, label, limits)?
+        return NodeInference { spec: spec, int64_values: int64_values, static_int64: static_int64, attributes: .None }
+    }
+    if operator == .Reshape {
+        let data = input_spec(values, inputs, 0, label)?
+        let shape_spec = input_spec(values, inputs, 1, label)?
+        if shape_spec.dtype != .Int64 { fail .UnsupportedType { op_type: node.op_type.clone() } }
+        if shape_spec.shape.len() != 1 {
+            fail .InvalidShape { node: label.clone(), reason: "Reshape shape input must be rank one" }
+        }
+        let .Some(shape_id) = inputs[1] else { fail graph_invalid("Reshape shape input is absent") }
+        let shape_value = values[shape_id.index.to_u64()]
+        if !shape_value.static_int64 {
+            fail .UnsupportedFeature { feature: "dynamic Reshape shape" }
+        }
+        let requested = shape_value.int64_values.view_of()
+        if shape_value.int64_values.len() != shape_spec.shape[0] {
+            fail .InvalidShape { node: label.clone(), reason: "Reshape shape values do not match their tensor shape" }
+        }
+        let shape = try {
+            reshape_shape(data.shape, requested, limits.max_rank)?
+        } catch {
+            _error => fail .InvalidShape { node: label.clone(), reason: "invalid Reshape target shape" },
+        }
+        let .Some(data_id) = inputs[0] else { fail graph_invalid("Reshape data input is absent") }
+        let static_int64 = data.dtype == .Int64 && values[data_id.index.to_u64()].static_int64
+        let int64_values = if static_int64 { values[data_id.index.to_u64()].int64_values.view_of().to_vec() } else { empty_values }
+        let spec = TensorSpec { name: output_name, dtype: data.dtype, shape: shape }
+        validate_spec(spec, label, limits)?
+        return NodeInference { spec: spec, int64_values: int64_values, static_int64: static_int64, attributes: .None }
+    }
+    if operator == .Transpose {
+        let .Some(input_id) = inputs[0] else { fail graph_invalid("required Transpose input is absent") }
+        let input = input_spec(values, inputs, 0, label)?
+        let requested = read_ints_attribute(node, "perm")
+        let perm: Vec<u64> = []
+        if requested is .Some(requested_values) {
+            for axis in requested_values {
+                if axis < 0 { fail .InvalidShape { node: label.clone(), reason: "Transpose permutation contains a negative axis" } }
+                perm.push(axis.to_u64())
+            }
+        } else {
+            for i in 0..input.shape.len() {
+                perm.push(input.shape.len() - 1 - i)
+            }
+        }
+        let shape = try {
+            transpose_shape(input.shape, perm, limits.max_rank)?
+        } catch {
+            _error => fail .InvalidShape { node: label.clone(), reason: "invalid Transpose permutation" },
+        }
+        let static_int64 = input.dtype == .Int64 && values[input_id.index.to_u64()].static_int64 && input.shape.len() == 1
+        let int64_values = if static_int64 { values[input_id.index.to_u64()].int64_values.view_of().to_vec() } else { empty_values }
+        let spec = TensorSpec { name: output_name, dtype: input.dtype, shape: shape }
+        validate_spec(spec, label, limits)?
+        return NodeInference { spec: spec, int64_values: int64_values, static_int64: static_int64, attributes: .Transpose { perm: perm } }
+    }
+    if operator == .Constant {
+        let .Some(value) = read_tensor_attribute(node, "value") else {
+            fail graph_invalid("Constant requires a dense tensor value")
+        }
+        let spec = TensorSpec { name: output_name, dtype: value.spec.dtype, shape: value.spec.shape.view_of().to_vec() }
+        validate_spec(spec, label, limits)?
+        let static_int64 = spec.dtype == .Int64
+        let int64_values = if static_int64 { value.int64_values.view_of().to_vec() } else { empty_values }
+        let attributes = OperatorAttributes.Constant {
+            value_spec: copy_spec(value.spec),
+            float_values: value.float_values.view_of().to_vec(),
+            int64_values: int64_values.view_of().to_vec(),
+        }
+        return NodeInference { spec: spec, int64_values: int64_values, static_int64: static_int64, attributes: attributes }
+    }
+    if operator == .Softmax {
+        let input = input_spec(values, inputs, 0, label)?
+        if input.dtype != .Float32 { fail .UnsupportedType { op_type: node.op_type.clone() } }
+        let rank = input.shape.len()
+        if rank == 0 {
+            fail .InvalidShape { node: label.clone(), reason: "Softmax requires a non-scalar input" }
+        }
+        let axis = read_int_attribute(node, "axis", -1)
+        let rank_i64 = rank.to_i64()
+        if axis < -rank_i64 || axis >= rank_i64 {
+            fail .InvalidShape { node: label.clone(), reason: "Softmax axis is outside the input rank" }
+        }
+        let normalized_axis = if axis < 0 { (rank_i64 + axis).to_u64() } else { axis.to_u64() }
+        let spec = TensorSpec { name: output_name, dtype: .Float32, shape: input.shape.view_of().to_vec() }
+        validate_spec(spec, label, limits)?
+        return NodeInference { spec: spec, int64_values: empty_values, static_int64: false, attributes: .Softmax { axis: normalized_axis } }
+    }
+    fail .UnsupportedOperator { domain: node.domain.clone(), op_type: node.op_type.clone(), version: 13 }
+}
+
+pub fn plan_model(model: ModelInfo, limits: ModelLimits) -> GraphPlan fails { OnnxError } {
+    if model.ir_version != 7 {
+        fail .UnsupportedVersion { component: "IR", version: model.ir_version }
+    }
+    if !standard_domain(model.opset_domain) {
+        fail .UnsupportedFeature { feature: "custom operator domain" }
+    }
+    if model.opset_version != 13 {
+        fail .UnsupportedVersion { component: "opset", version: model.opset_version }
+    }
+    if model.nodes.len() > limits.max_nodes {
+        fail .ResourceLimit { resource: "nodes", limit: limits.max_nodes }
+    }
+    if model.nodes.len() > graph.MAX_NODES {
+        fail .ResourceLimit { resource: "graph nodes", limit: graph.MAX_NODES }
+    }
+    let values: Vec<PlanValue> = []
+    let bindings: Vec<NameIndex> = []
+    let initializer_ids: Vec<ValueId> = []
+    let input_ids: Vec<ValueId> = []
+    for spec in model.inputs {
+        if spec.name.is_empty() { fail graph_invalid("graph input name is empty") }
+        if values.len() >= limits.max_values || values.len() >= graph.MAX_NODES {
+            fail .ResourceLimit { resource: "values", limit: limits.max_values }
+        }
+        validate_spec(spec, spec.name, limits)?
+        let id = ValueId { index: values.len().to_u32() }
+        values.push(PlanValue { spec: copy_spec(spec), has_spec: true, producer: .None, int64_values: [], static_int64: false })
+        bindings.push(NameIndex { name: spec.name.clone(), index: id.index })
+        input_ids.push(id)
+    }
+    for initializer in model.initializers {
+        let spec = initializer.spec
+        if spec.name.is_empty() { fail graph_invalid("initializer name is empty") }
+        if values.len() >= limits.max_values || values.len() >= graph.MAX_NODES {
+            fail .ResourceLimit { resource: "values", limit: limits.max_values }
+        }
+        validate_spec(spec, spec.name, limits)?
+        let static_int64 = spec.dtype == .Int64
+        let int64_values = initializer.int64_values.view_of().to_vec()
+        let id = ValueId { index: values.len().to_u32() }
+        values.push(PlanValue { spec: copy_spec(spec), has_spec: true, producer: .None, int64_values: int64_values, static_int64: static_int64 })
+        initializer_ids.push(id)
+        bindings.push(NameIndex { name: spec.name.clone(), index: id.index })
+    }
+    for i in 0..model.nodes.len() {
+        let node = model.nodes[i]
+        if node.outputs.len() != 1 || node.outputs[0].is_empty() {
+            fail graph_invalid("supported operators require one named output")
+        }
+        if values.len() >= limits.max_values || values.len() >= graph.MAX_NODES {
+            fail .ResourceLimit { resource: "values", limit: limits.max_values }
+        }
+        let id = ValueId { index: values.len().to_u32() }
+        let output_name = node.outputs[0].clone()
+        values.push(PlanValue {
+            spec: TensorSpec { name: output_name.clone(), dtype: .Float32, shape: [] },
+            has_spec: false,
+            producer: .Some(i.to_u32()),
+            int64_values: [],
+            static_int64: false,
+        })
+        bindings.push(NameIndex { name: output_name, index: id.index })
+    }
+    bindings.sort()
+    for i in 1..bindings.len() {
+        if bindings[i - 1].name == bindings[i].name {
+            fail graph_invalid("duplicate graph value definition")
+        }
+    }
+    let topology: graph.DiGraph<(), ()> = graph.DiGraph.new<(), ()>()
+    for _i in 0..model.nodes.len() {
+        let _node_id = try {
+            topology.add_node(())?
+        } catch {
+            _error => fail .ResourceLimit { resource: "graph nodes", limit: limits.max_nodes },
+        }
+    }
+    let resolved: Vec<ResolvedNode> = []
+    for i in 0..model.nodes.len() {
+        let node = model.nodes[i]
+        let (operator, version) = resolve_operator(node.domain, node.op_type, model.opset_version)?
+        validate_node(node, operator)?
+        let .Some(output) = find_value(bindings, node.outputs[0]) else {
+            fail graph_invalid("operator output has no normalized value ID")
+        }
+        let inputs: Vec<Option<ValueId>> = []
+        for input_index in 0..node.inputs.len() {
+            let input_name = node.inputs[input_index]
+            if input_name.is_empty() {
+                if operator == .Gemm && input_index == 2 {
+                    inputs.push(.None)
+                    continue
+                }
+                fail graph_invalid("empty optional input is not allowed by operator schema")
+            }
+            let .Some(input) = find_value(bindings, input_name) else {
+                fail graph_invalid("node input references an undefined value")
+            }
+            inputs.push(.Some(input))
+            if values[input.index.to_u64()].producer is .Some(producer) {
+                let from = graph.NodeId.from_u32(producer)
+                let to = graph.NodeId.from_u32(i.to_u32())
+                let _edge = try {
+                    topology.add_edge(from, to, ())?
+                } catch {
+                    _error => fail .ResourceLimit { resource: "graph edges", limit: graph.MAX_DIRECTED_EDGES },
+                }
+            }
+        }
+        resolved.push(ResolvedNode {
+            source_index: i.to_u32(),
+            version: version,
+            operator: operator,
+            inputs: inputs,
+            output: output,
+        })
+    }
+    let order: Vec<graph.NodeId> = try {
+        topology.toposort()?
+    } catch {
+        error => match error {
+            .Cycle { node } => fail .GraphCycle { node: node_label(model.nodes[node.raw.to_u64()]) },
+            _ => fail graph_invalid("graph topology validation failed"),
+        },
+    }
+    let planned_nodes: Vec<PlannedNode> = []
+    for graph_node in order {
+        let source_index = graph_node.raw.to_u64()
+        let node = model.nodes[source_index]
+        let resolved_node = resolved[source_index]
+        let inference = infer_node(node, resolved_node.operator, resolved_node.inputs, values, limits)?
+        values[resolved_node.output.index.to_u64()].spec = inference.spec
+        values[resolved_node.output.index.to_u64()].has_spec = true
+        values[resolved_node.output.index.to_u64()].int64_values = inference.int64_values
+        values[resolved_node.output.index.to_u64()].static_int64 = inference.static_int64
+        planned_nodes.push(PlannedNode {
+            source_index: resolved_node.source_index,
+            name: node.name.clone(),
+            domain: node.domain.clone(),
+            op_type: node.op_type.clone(),
+            operator: resolved_node.operator,
+            version: resolved_node.version,
+            inputs: resolved_node.inputs.view_of().to_vec(),
+            output: resolved_node.output,
+            attributes: inference.attributes,
+        })
+    }
+    let output_ids: Vec<ValueId> = []
+    for spec in model.outputs {
+        if spec.name.is_empty() { fail graph_invalid("graph output name is empty") }
+        let .Some(id) = find_value(bindings, spec.name) else {
+            fail graph_invalid("graph output references an undefined value")
+        }
+        if !values[id.index.to_u64()].has_spec || !spec_matches(values[id.index.to_u64()].spec, spec) {
+            fail .InvalidShape { node: spec.name.clone(), reason: "graph output type or shape disagrees with inference" }
+        }
+        output_ids.push(id)
+    }
+    let sorted_outputs = output_ids.view_of().to_vec()
+    sorted_outputs.sort()
+    for i in 1..sorted_outputs.len() {
+        if sorted_outputs[i - 1] == sorted_outputs[i] {
+            fail graph_invalid("duplicate graph output name")
+        }
+    }
+    for spec in model.value_info {
+        let .Some(id) = find_value(bindings, spec.name) else {
+            fail graph_invalid("value_info references an undefined value")
+        }
+        if !values[id.index.to_u64()].has_spec || !spec_matches(values[id.index.to_u64()].spec, spec) {
+            fail .InvalidShape { node: spec.name.clone(), reason: "value_info type or shape disagrees with inference" }
+        }
+    }
+    let specs: Vec<TensorSpec> = []
+    for value in values {
+        if !value.has_spec {
+            fail .InvalidShape { node: value.spec.name.clone(), reason: "value shape was not inferred" }
+        }
+        specs.push(copy_spec(value.spec))
+    }
+    GraphPlan {
+        graph_name: model.graph_name.clone(),
+        opset_domain: model.opset_domain.clone(),
+        opset_version: model.opset_version,
+        values: specs,
+        inputs: input_ids,
+        outputs: output_ids,
+        initializers: initializer_ids,
+        nodes: planned_nodes,
+    }
+}

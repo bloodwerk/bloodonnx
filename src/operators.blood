@@ -1,0 +1,909 @@
+namespace bloodrt
+
+priv fn operator_label(node: PlannedNode) -> str {
+    if node.name.is_empty() { node.op_type.clone() } else { node.name.clone() }
+}
+
+priv fn operator_input(inputs: [Option<view Tensor>], index: u64, label: str) -> view Tensor from { inputs } fails { OnnxError } {
+    if index >= inputs.len() {
+        fail .InvalidShape { node: label.clone(), reason: "operator input is absent" }
+    }
+    let .Some(input) = inputs[index] else {
+        fail .InvalidShape { node: label.clone(), reason: "operator input is absent" }
+    }
+    input
+}
+
+priv fn operator_shape_count(shape: [u64], max_rank: u64) -> u64 fails { OnnxError } {
+    try {
+        shape_elements(shape, max_rank)?
+    } catch {
+        error => fail .Tensor { error: error },
+    }
+}
+
+priv fn operator_shape_range_count(shape: [u64], start: u64, count: u64, max_rank: u64, label: str) -> u64 fails { OnnxError } {
+    if shape.len() > max_rank || start > shape.len() || count > shape.len() - start {
+        fail .InvalidShape { node: label.clone(), reason: "operator shape range is outside rank" }
+    }
+    let product = 1u64
+    for i in start..start + count {
+        product = operator_checked_mul(product, shape[i])?
+    }
+    product
+}
+
+priv fn operator_broadcast_shape(a: [u64], b: [u64], max_rank: u64, label: str) -> Vec<u64> fails { OnnxError } {
+    try {
+        broadcast_shape(a, b, max_rank)?
+    } catch {
+        error => fail .InvalidShape { node: label.clone(), reason: "operator input shapes are not broadcastable" },
+    }
+}
+
+priv fn operator_reshape_shape(input: [u64], requested: [i64], max_rank: u64, label: str) -> Vec<u64> fails { OnnxError } {
+    try {
+        reshape_shape(input, requested, max_rank)?
+    } catch {
+        error => fail .InvalidShape { node: label.clone(), reason: "invalid Reshape target shape" },
+    }
+}
+
+priv fn operator_transpose_shape(input: [u64], perm: [u64], max_rank: u64, label: str) -> Vec<u64> fails { OnnxError } {
+    try {
+        transpose_shape(input, perm, max_rank)?
+    } catch {
+        error => fail .InvalidShape { node: label.clone(), reason: "invalid Transpose permutation" },
+    }
+}
+
+priv fn operator_transpose_index(input: [u64], perm: [u64], output_index: u64, max_rank: u64, label: str) -> u64 fails { OnnxError } {
+    try {
+        transpose_input_index(input, perm, output_index, max_rank)?
+    } catch {
+        error => fail .InvalidShape { node: label.clone(), reason: "invalid Transpose index" },
+    }
+}
+
+priv fn operator_f32_at(tensor: view Tensor, index: u64) -> f32 fails { OnnxError } {
+    try {
+        Tensor.f32_at(tensor, index)?
+    } catch {
+        error => fail .Tensor { error: error },
+    }
+}
+
+priv fn operator_i64_at(tensor: view Tensor, index: u64) -> i64 fails { OnnxError } {
+    try {
+        Tensor.i64_at(tensor, index)?
+    } catch {
+        error => fail .Tensor { error: error },
+    }
+}
+
+priv fn operator_make_f32(move shape: Vec<u64>, move values: Vec<f32>, mut budget: Budget) -> Tensor fails { OnnxError } {
+    try {
+        Tensor.from_f32_owned(move shape, move values, mut budget)?
+    } catch {
+        error => fail .Tensor { error: error },
+    }
+}
+
+priv fn operator_make_i64(move shape: Vec<u64>, move values: Vec<i64>, mut budget: Budget) -> Tensor fails { OnnxError } {
+    try {
+        Tensor.from_i64_owned(move shape, move values, mut budget)?
+    } catch {
+        error => fail .Tensor { error: error },
+    }
+}
+
+
+priv fn operator_checked_mul(a: u64, b: u64) -> u64 fails { OnnxError } {
+    try {
+        std.u64.checked_mul(a, b)?
+    } catch {
+        _error => fail .Tensor { error: .ShapeOverflow },
+    }
+}
+
+priv fn operator_checked_add(a: u64, b: u64) -> u64 fails { OnnxError } {
+    try {
+        std.u64.checked_add(a, b)?
+    } catch {
+        _error => fail .Tensor { error: .ShapeOverflow },
+    }
+}
+
+priv fn operator_broadcast_index(output_shape: [u64], input_shape: [u64], output_index: u64, label: str) -> u64 fails { OnnxError } {
+    if input_shape.len() > output_shape.len() {
+        fail .InvalidShape { node: label.clone(), reason: "broadcast input rank exceeds output rank" }
+    }
+    let offset = output_shape.len() - input_shape.len()
+    let remaining = output_index
+    let input_index: u64 = 0
+    let input_stride: u64 = 1
+    for i in 0..output_shape.len() {
+        let output_axis = output_shape.len() - 1 - i
+        let output_dim = output_shape[output_axis]
+        if output_dim == 0 {
+            fail .InvalidShape { node: label.clone(), reason: "cannot index an empty output tensor" }
+        }
+        let coordinate = remaining % output_dim
+        remaining /= output_dim
+        if output_axis >= offset {
+            let input_axis = output_axis - offset
+            let input_dim = input_shape[input_axis]
+            if input_dim != 1 && input_dim != output_dim {
+                fail .InvalidShape { node: label.clone(), reason: "broadcast input shape disagrees with output" }
+            }
+            if input_dim != 1 {
+                input_index = operator_checked_add(input_index, operator_checked_mul(coordinate, input_stride)?)?
+            }
+            input_stride = operator_checked_mul(input_stride, input_dim)?
+        }
+    }
+    input_index
+}
+
+priv fn operator_validate_output(node: PlannedNode, shape: [u64], dtype: DType, output: TensorSpec) -> () fails { OnnxError } {
+    if output.dtype != dtype {
+        fail .UnsupportedType { op_type: node.op_type.clone() }
+    }
+    if output.shape != shape {
+        fail .InvalidShape { node: operator_label(node), reason: "operator output shape disagrees with plan" }
+    }
+}
+
+priv fn operator_preflight(output: TensorSpec, max_rank: u64, budget: Budget) -> () fails { OnnxError } {
+    let byte_len = try {
+        tensor_byte_len(output.dtype, output.shape, max_rank)?
+    } catch {
+        error => fail .Tensor { error: error },
+    }
+    try {
+        Budget.check_reserve(budget, byte_len)?
+    } catch {
+        error => fail .Tensor { error: error },
+    }
+}
+
+priv fn operator_binary(node: PlannedNode, inputs: [Option<view Tensor>], output: TensorSpec, max_rank: u64, mut budget: Budget) -> Tensor fails { OnnxError } {
+    let label = operator_label(node)
+    let a = operator_input(inputs, 0, label)?
+    let b = operator_input(inputs, 1, label)?
+    if Tensor.dtype(a) != .Float32 || Tensor.dtype(b) != .Float32 {
+        fail .UnsupportedType { op_type: node.op_type.clone() }
+    }
+    let shape = operator_broadcast_shape(a.shape, b.shape, max_rank, label)?
+    operator_validate_output(node, shape, .Float32, output)?
+    let count = operator_shape_count(shape, max_rank)?
+    let values: Vec<f32> = Vec.with_capacity<f32>(count)
+    for i in 0..count {
+        let a_index = operator_broadcast_index(shape, a.shape, i, label)?
+        let b_index = operator_broadcast_index(shape, b.shape, i, label)?
+        let av = operator_f32_at(a, a_index)?
+        let bv = operator_f32_at(b, b_index)?
+        let value = if node.operator == .Add { av + bv }
+            else if node.operator == .Sub { av - bv }
+            else if node.operator == .Mul { av * bv }
+            else { av / bv }
+        values.push(value)
+    }
+    operator_make_f32(move shape, move values, mut budget)?
+}
+
+priv fn operator_unary(node: PlannedNode, inputs: [Option<view Tensor>], output: TensorSpec, max_rank: u64, mut budget: Budget) -> Tensor fails { OnnxError } {
+    let label = operator_label(node)
+    let input = operator_input(inputs, 0, label)?
+    if Tensor.dtype(input) != .Float32 {
+        fail .UnsupportedType { op_type: node.op_type.clone() }
+    }
+    operator_validate_output(node, input.shape, .Float32, output)?
+    let count = operator_shape_count(input.shape, max_rank)?
+    let values: Vec<f32> = Vec.with_capacity<f32>(count)
+    for i in 0..count {
+        let x = operator_f32_at(input, i)?
+        if node.operator == .Relu {
+            values.push(if x < 0.0 { 0.0 } else { x })
+        } else if x >= 0.0 {
+            values.push(1.0 / (1.0 + std.f32.exp(-x)))
+        } else {
+            let exp_x = std.f32.exp(x)
+            values.push(exp_x / (1.0 + exp_x))
+        }
+    }
+    operator_make_f32(input.shape.view_of().to_vec(), move values, mut budget)?
+}
+
+priv fn operator_identity(node: PlannedNode, inputs: [Option<view Tensor>], output: TensorSpec, max_rank: u64, mut budget: Budget) -> Tensor fails { OnnxError } {
+    let label = operator_label(node)
+    let input = operator_input(inputs, 0, label)?
+    operator_validate_output(node, input.shape, Tensor.dtype(input), output)?
+    let count = operator_shape_count(input.shape, max_rank)?
+    if Tensor.dtype(input) == .Float32 {
+        let values = input.f32_values.view_of().to_vec()
+        if values.len() != count { fail .InvalidShape { node: label, reason: "input storage disagrees with shape" } }
+        return operator_make_f32(input.shape.view_of().to_vec(), move values, mut budget)?
+    }
+    if Tensor.dtype(input) == .Int64 {
+        let values = input.i64_values.view_of().to_vec()
+        if values.len() != count { fail .InvalidShape { node: label, reason: "input storage disagrees with shape" } }
+        return operator_make_i64(input.shape.view_of().to_vec(), move values, mut budget)?
+    }
+    fail .UnsupportedType { op_type: node.op_type.clone() }
+}
+
+priv fn operator_reshape(node: PlannedNode, inputs: [Option<view Tensor>], output: TensorSpec, max_rank: u64, mut budget: Budget) -> Tensor fails { OnnxError } {
+    let label = operator_label(node)
+    let data = operator_input(inputs, 0, label)?
+    let shape_tensor = operator_input(inputs, 1, label)?
+    if Tensor.dtype(shape_tensor) != .Int64 || shape_tensor.shape.len() != 1 {
+        fail .InvalidShape { node: label.clone(), reason: "Reshape shape input must be a rank-one int64 tensor" }
+    }
+    if shape_tensor.i64_values.len() > max_rank {
+        fail .InvalidShape { node: label.clone(), reason: "Reshape target rank exceeds limit" }
+    }
+    let requested: Vec<i64> = []
+    for i in 0..shape_tensor.i64_values.len() {
+        requested.push(operator_i64_at(shape_tensor, i)?)
+    }
+    let shape = operator_reshape_shape(data.shape, requested, max_rank, label)?
+    operator_validate_output(node, shape, Tensor.dtype(data), output)?
+    let count = operator_shape_count(data.shape, max_rank)?
+    if Tensor.dtype(data) == .Float32 {
+        let values = data.f32_values.view_of().to_vec()
+        if values.len() != count { fail .InvalidShape { node: label, reason: "input storage disagrees with shape" } }
+        return operator_make_f32(move shape, move values, mut budget)?
+    }
+    if Tensor.dtype(data) == .Int64 {
+        let values = data.i64_values.view_of().to_vec()
+        if values.len() != count { fail .InvalidShape { node: label, reason: "input storage disagrees with shape" } }
+        return operator_make_i64(move shape, move values, mut budget)?
+    }
+    fail .UnsupportedType { op_type: node.op_type.clone() }
+}
+
+priv fn operator_transpose(node: PlannedNode, inputs: [Option<view Tensor>], output: TensorSpec, max_rank: u64, mut budget: Budget) -> Tensor fails { OnnxError } {
+    let label = operator_label(node)
+    let input = operator_input(inputs, 0, label)?
+    let .Transpose { perm } = node.attributes else {
+        fail .InvalidModel { at: 0, reason: "Transpose plan is missing its permutation" }
+    }
+    let shape = operator_transpose_shape(input.shape, perm, max_rank, label)?
+    operator_validate_output(node, shape, Tensor.dtype(input), output)?
+    let count = operator_shape_count(shape, max_rank)?
+    if Tensor.dtype(input) == .Float32 {
+        let values: Vec<f32> = Vec.with_capacity<f32>(count)
+        for i in 0..count {
+            let input_index = operator_transpose_index(input.shape, perm, i, max_rank, label)?
+            values.push(operator_f32_at(input, input_index)?)
+        }
+        return operator_make_f32(move shape, move values, mut budget)?
+    }
+    if Tensor.dtype(input) == .Int64 {
+        let values: Vec<i64> = Vec.with_capacity<i64>(count)
+        for i in 0..count {
+            let input_index = operator_transpose_index(input.shape, perm, i, max_rank, label)?
+            values.push(operator_i64_at(input, input_index)?)
+        }
+        return operator_make_i64(move shape, move values, mut budget)?
+    }
+    fail .UnsupportedType { op_type: node.op_type.clone() }
+}
+
+priv fn operator_matmul(node: PlannedNode, inputs: [Option<view Tensor>], output: TensorSpec, max_rank: u64, mut budget: Budget) -> Tensor fails { OnnxError } {
+    let label = operator_label(node)
+    let a = operator_input(inputs, 0, label)?
+    let b = operator_input(inputs, 1, label)?
+    if Tensor.dtype(a) != .Float32 || Tensor.dtype(b) != .Float32 {
+        fail .UnsupportedType { op_type: node.op_type.clone() }
+    }
+    let a_rank = a.shape.len()
+    let b_rank = b.shape.len()
+    if a_rank == 0 || b_rank == 0 {
+        fail .InvalidShape { node: label.clone(), reason: "MatMul does not accept scalar inputs" }
+    }
+    let a_vector = a_rank == 1
+    let b_vector = b_rank == 1
+    let a_m = if a_vector { 1 } else { a.shape[a_rank - 2] }
+    let a_k = a.shape[a_rank - 1]
+    let b_k = if b_vector { b.shape[0] } else { b.shape[b_rank - 2] }
+    let b_n = if b_vector { 1 } else { b.shape[b_rank - 1] }
+    if a_k != b_k {
+        fail .InvalidShape { node: label.clone(), reason: "MatMul inner dimensions do not match" }
+    }
+    let a_batch: Vec<u64> = []
+    if !a_vector { for i in 0..a_rank - 2 { a_batch.push(a.shape[i]) } }
+    let b_batch: Vec<u64> = []
+    if !b_vector { for i in 0..b_rank - 2 { b_batch.push(b.shape[i]) } }
+    let batch = operator_broadcast_shape(a_batch, b_batch, max_rank, label)?
+    let shape: Vec<u64> = batch.view_of().to_vec()
+    if !a_vector { shape.push(a_m) }
+    if !b_vector { shape.push(b_n) }
+    operator_validate_output(node, shape, .Float32, output)?
+    let output_count = operator_shape_count(shape, max_rank)?
+    if output_count == 0 {
+        return operator_make_f32(move shape, [], mut budget)?
+    }
+    let batch_count = operator_shape_count(batch, max_rank)?
+    let a_matrix_count = operator_checked_mul(a_m, a_k)?
+    let b_matrix_count = operator_checked_mul(b_k, b_n)?
+    let values: Vec<f32> = Vec.with_capacity<f32>(output_count)
+    for batch_index in 0..batch_count {
+        let a_batch_index = operator_broadcast_index(batch, a_batch, batch_index, label)?
+        let b_batch_index = operator_broadcast_index(batch, b_batch, batch_index, label)?
+        let a_batch_offset = operator_checked_mul(a_batch_index, a_matrix_count)?
+        let b_batch_offset = operator_checked_mul(b_batch_index, b_matrix_count)?
+        for row in 0..a_m {
+            for col in 0..b_n {
+                let sum: f32 = 0.0
+                for k in 0..a_k {
+                    let a_index = operator_checked_add(a_batch_offset, operator_checked_add(operator_checked_mul(row, a_k)?, k)?)?
+                    let b_index = operator_checked_add(b_batch_offset, operator_checked_add(operator_checked_mul(k, b_n)?, col)?)?
+                    sum += operator_f32_at(a, a_index)? * operator_f32_at(b, b_index)?
+                }
+                values.push(sum)
+            }
+        }
+    }
+    if values.len() != output_count {
+        fail .InvalidShape { node: label, reason: "MatMul kernel output count disagrees with plan" }
+    }
+    operator_make_f32(move shape, move values, mut budget)?
+}
+
+priv fn operator_gemm(node: PlannedNode, inputs: [Option<view Tensor>], output: TensorSpec, max_rank: u64, mut budget: Budget) -> Tensor fails { OnnxError } {
+    let label = operator_label(node)
+    let a = operator_input(inputs, 0, label)?
+    let b = operator_input(inputs, 1, label)?
+    if Tensor.dtype(a) != .Float32 || Tensor.dtype(b) != .Float32 {
+        fail .UnsupportedType { op_type: node.op_type.clone() }
+    }
+    let .Gemm { alpha, beta, trans_a, trans_b } = node.attributes else {
+        fail .InvalidModel { at: 0, reason: "Gemm plan is missing its attributes" }
+    }
+    if a.shape.len() != 2 || b.shape.len() != 2 {
+        fail .InvalidShape { node: label.clone(), reason: "Gemm inputs A and B must have rank two" }
+    }
+    let a_rows = a.shape[0]
+    let a_cols = a.shape[1]
+    let b_rows = b.shape[0]
+    let b_cols = b.shape[1]
+    let m = if trans_a { a_cols } else { a_rows }
+    let a_k = if trans_a { a_rows } else { a_cols }
+    let b_k = if trans_b { b_cols } else { b_rows }
+    let n = if trans_b { b_rows } else { b_cols }
+    if a_k != b_k {
+        fail .InvalidShape { node: label.clone(), reason: "Gemm inner dimensions do not match" }
+    }
+    let shape: Vec<u64> = [m, n].to_vec()
+    operator_validate_output(node, shape, .Float32, output)?
+    let c: Option<view Tensor> = if inputs.len() == 3 && inputs[2] is .Some(_) {
+        let c_input = operator_input(inputs, 2, label)?
+        if Tensor.dtype(c_input) != .Float32 {
+            fail .UnsupportedType { op_type: node.op_type.clone() }
+        }
+        if c_input.shape.len() > 2 {
+            fail .InvalidShape { node: label.clone(), reason: "Gemm C rank exceeds output rank" }
+        }
+        let c_broadcast = operator_broadcast_shape(c_input.shape, shape, max_rank, label)?
+        if c_broadcast != shape {
+            fail .InvalidShape { node: label.clone(), reason: "Gemm C is not unidirectionally broadcastable" }
+        }
+        Option.Some(c_input)
+    } else {
+        .None
+    }
+    let count = operator_shape_count(shape, max_rank)?
+    let values: Vec<f32> = Vec.with_capacity<f32>(count)
+    for row in 0..m {
+        for col in 0..n {
+            let sum: f32 = 0.0
+            for k in 0..a_k {
+                let a_row = if trans_a { k } else { row }
+                let a_col = if trans_a { row } else { k }
+                let b_row = if trans_b { col } else { k }
+                let b_col = if trans_b { k } else { col }
+                let a_index = operator_checked_add(operator_checked_mul(a_row, a_cols)?, a_col)?
+                let b_index = operator_checked_add(operator_checked_mul(b_row, b_cols)?, b_col)?
+                sum += operator_f32_at(a, a_index)? * operator_f32_at(b, b_index)?
+            }
+            let output_index = operator_checked_add(operator_checked_mul(row, n)?, col)?
+            let c_value = if c is .Some(c_tensor) {
+                let c_index = operator_broadcast_index(shape, c_tensor.shape, output_index, label)?
+                operator_f32_at(c_tensor, c_index)?
+            } else {
+                0.0
+            }
+            let value = alpha * sum + beta * c_value
+            values.push(value)
+        }
+    }
+    if values.len() != count {
+        fail .InvalidShape { node: label, reason: "Gemm kernel output count disagrees with plan" }
+    }
+    operator_make_f32(move shape, move values, mut budget)?
+}
+
+priv fn operator_softmax(node: PlannedNode, inputs: [Option<view Tensor>], output: TensorSpec, max_rank: u64, mut budget: Budget) -> Tensor fails { OnnxError } {
+    let label = operator_label(node)
+    let input = operator_input(inputs, 0, label)?
+    if Tensor.dtype(input) != .Float32 {
+        fail .UnsupportedType { op_type: node.op_type.clone() }
+    }
+    let .Softmax { axis } = node.attributes else {
+        fail .InvalidModel { at: 0, reason: "Softmax plan is missing its axis" }
+    }
+    if input.shape.is_empty() || axis >= input.shape.len() {
+        fail .InvalidShape { node: label.clone(), reason: "Softmax axis is outside the input rank" }
+    }
+    operator_validate_output(node, input.shape, .Float32, output)?
+    let count = operator_shape_count(input.shape, max_rank)?
+    let values = Vec.filled(count, 0.0f32)
+    if count == 0 {
+        return operator_make_f32(input.shape.view_of().to_vec(), move values, mut budget)?
+    }
+    let outer = operator_shape_range_count(input.shape, 0, axis, max_rank, label)?
+    let inner = operator_shape_range_count(input.shape, axis + 1, input.shape.len() - axis - 1, max_rank, label)?
+    let axis_len = input.shape[axis]
+    let outer_stride = operator_checked_mul(axis_len, inner)?
+    for outer_index in 0..outer {
+        let outer_base = operator_checked_mul(outer_index, outer_stride)?
+        for inner_index in 0..inner {
+            let max_value = std.f32.NEG_INFINITY
+            let has_nan = false
+            for axis_index in 0..axis_len {
+                let position = operator_checked_add(outer_base, operator_checked_add(operator_checked_mul(axis_index, inner)?, inner_index)?)?
+                let x = operator_f32_at(input, position)?
+                if std.f32.is_nan(x) {
+                    has_nan = true
+                } else if x > max_value {
+                    max_value = x
+                }
+            }
+            if has_nan || std.f32.is_infinite(max_value) {
+                for axis_index in 0..axis_len {
+                    let position = operator_checked_add(outer_base, operator_checked_add(operator_checked_mul(axis_index, inner)?, inner_index)?)?
+                    values[position] = std.f32.NAN
+                }
+            } else {
+                let sum: f32 = 0.0
+                for axis_index in 0..axis_len {
+                    let position = operator_checked_add(outer_base, operator_checked_add(operator_checked_mul(axis_index, inner)?, inner_index)?)?
+                    sum += std.f32.exp(operator_f32_at(input, position)? - max_value)
+                }
+                for axis_index in 0..axis_len {
+                    let position = operator_checked_add(outer_base, operator_checked_add(operator_checked_mul(axis_index, inner)?, inner_index)?)?
+                    values[position] = std.f32.exp(operator_f32_at(input, position)? - max_value) / sum
+                }
+            }
+        }
+    }
+    operator_make_f32(input.shape.view_of().to_vec(), move values, mut budget)?
+}
+
+priv fn operator_constant(node: PlannedNode, output: TensorSpec, max_rank: u64, mut budget: Budget) -> Tensor fails { OnnxError } {
+    let .Constant { value_spec, float_values, int64_values } = node.attributes else {
+        fail .InvalidModel { at: 0, reason: "Constant plan is missing its value" }
+    }
+    operator_validate_output(node, value_spec.shape, value_spec.dtype, output)?
+    let count = operator_shape_count(value_spec.shape, max_rank)?
+    if value_spec.dtype == .Float32 {
+        if float_values.len() != count {
+            fail .InvalidShape { node: operator_label(node), reason: "Constant float storage disagrees with shape" }
+        }
+        return operator_make_f32(value_spec.shape.view_of().to_vec(), float_values.view_of().to_vec(), mut budget)?
+    }
+    if value_spec.dtype == .Int64 {
+        if int64_values.len() != count {
+            fail .InvalidShape { node: operator_label(node), reason: "Constant int64 storage disagrees with shape" }
+        }
+        return operator_make_i64(value_spec.shape.view_of().to_vec(), int64_values.view_of().to_vec(), mut budget)?
+    }
+    fail .UnsupportedType { op_type: node.op_type.clone() }
+}
+
+pub fn execute_cpu_operator(node: PlannedNode, inputs: [Option<view Tensor>], output: TensorSpec, max_rank: u64, mut budget: Budget) -> Tensor fails { OnnxError } {
+    if node.version != 13 {
+        fail .UnsupportedVersion { component: "operator", version: node.version }
+    }
+    operator_preflight(output, max_rank, budget)?
+    if node.operator == .Add || node.operator == .Sub || node.operator == .Mul || node.operator == .Div {
+        return operator_binary(node, inputs, output, max_rank, mut budget)?
+    }
+    if node.operator == .Relu || node.operator == .Sigmoid {
+        return operator_unary(node, inputs, output, max_rank, mut budget)?
+    }
+    if node.operator == .Identity {
+        return operator_identity(node, inputs, output, max_rank, mut budget)?
+    }
+    if node.operator == .Reshape {
+        return operator_reshape(node, inputs, output, max_rank, mut budget)?
+    }
+    if node.operator == .Transpose {
+        return operator_transpose(node, inputs, output, max_rank, mut budget)?
+    }
+    if node.operator == .MatMul {
+        return operator_matmul(node, inputs, output, max_rank, mut budget)?
+    }
+    if node.operator == .Gemm {
+        return operator_gemm(node, inputs, output, max_rank, mut budget)?
+    }
+    if node.operator == .Softmax {
+        return operator_softmax(node, inputs, output, max_rank, mut budget)?
+    }
+    if node.operator == .Constant {
+        return operator_constant(node, output, max_rank, mut budget)?
+    }
+    fail .UnsupportedOperator { domain: node.domain.clone(), op_type: node.op_type.clone(), version: node.version }
+}
+
+
+priv fn kernel_test_node(operator: OperatorKind, op_type: str) -> PlannedNode {
+    PlannedNode {
+        source_index: 0,
+        name: "kernel-test",
+        domain: "",
+        op_type: op_type.clone(),
+        operator: operator,
+        version: 13,
+        inputs: [],
+        output: ValueId { index: 0 },
+        attributes: .None,
+    }
+}
+
+priv fn kernel_test_output(dtype: DType, shape: Vec<u64>) -> TensorSpec {
+    TensorSpec { name: "Y", dtype: dtype, shape: shape.view_of().to_vec() }
+}
+
+priv fn kernel_near(actual: f32, expected: f32) -> bool {
+    std.f32.abs(actual - expected) <= 0.00001 + 0.0001 * std.f32.abs(expected)
+}
+
+test "elementwise kernels broadcast all binary ops without mutating inputs" {
+    let budget = Budget.new(Limits { max_rank: 8, max_tensor_bytes: 4096, max_live_bytes: 16384 })
+    let a = Tensor.from_f32([2, 1], [1.0, 2.0], mut budget)?
+    let b = Tensor.from_f32([1, 3], [10.0, 20.0, 30.0], mut budget)?
+
+    let add = execute_cpu_operator(kernel_test_node(.Add, "Add"), [Option.Some(a), Option.Some(b)], kernel_test_output(.Float32, [2u64, 3u64].to_vec()), 8, mut budget)?
+    assert Tensor.f32_at(add, 0)? == 11.0
+    assert Tensor.f32_at(add, 1)? == 21.0
+    assert Tensor.f32_at(add, 2)? == 31.0
+    assert Tensor.f32_at(add, 3)? == 12.0
+    assert Tensor.f32_at(add, 5)? == 32.0
+    Tensor.release(move add, mut budget)?
+
+    let sub = execute_cpu_operator(kernel_test_node(.Sub, "Sub"), [Option.Some(a), Option.Some(b)], kernel_test_output(.Float32, [2u64, 3u64].to_vec()), 8, mut budget)?
+    assert Tensor.f32_at(sub, 0)? == -9.0 && Tensor.f32_at(sub, 5)? == -28.0
+    Tensor.release(move sub, mut budget)?
+
+    let mul = execute_cpu_operator(kernel_test_node(.Mul, "Mul"), [Option.Some(a), Option.Some(b)], kernel_test_output(.Float32, [2u64, 3u64].to_vec()), 8, mut budget)?
+    assert Tensor.f32_at(mul, 0)? == 10.0 && Tensor.f32_at(mul, 5)? == 60.0
+    Tensor.release(move mul, mut budget)?
+
+    let div = execute_cpu_operator(kernel_test_node(.Div, "Div"), [Option.Some(a), Option.Some(b)], kernel_test_output(.Float32, [2u64, 3u64].to_vec()), 8, mut budget)?
+    assert kernel_near(Tensor.f32_at(div, 0)?, 0.1)
+    assert kernel_near(Tensor.f32_at(div, 5)?, 2.0 / 30.0)
+    Tensor.release(move div, mut budget)?
+    assert Tensor.f32_at(a, 0)? == 1.0 && Tensor.f32_at(b, 2)? == 30.0
+    Tensor.release(move a, mut budget)?
+    Tensor.release(move b, mut budget)?
+}
+
+test "elementwise kernels handle scalar, empty and IEEE division cases" {
+    let budget = Budget.new(Limits { max_rank: 8, max_tensor_bytes: 4096, max_live_bytes: 16384 })
+    let scalar = Tensor.from_f32([], [2.0], mut budget)?
+    let vector = Tensor.from_f32([2], [3.0, 4.0], mut budget)?
+    let sum = execute_cpu_operator(kernel_test_node(.Add, "Add"), [Option.Some(scalar), Option.Some(vector)], kernel_test_output(.Float32, [2u64].to_vec()), 8, mut budget)?
+    assert Tensor.f32_at(sum, 0)? == 5.0 && Tensor.f32_at(sum, 1)? == 6.0
+    Tensor.release(move sum, mut budget)?
+    Tensor.release(move scalar, mut budget)?
+    Tensor.release(move vector, mut budget)?
+
+    let empty_a = Tensor.from_f32([0, 2], [], mut budget)?
+    let empty_b = Tensor.from_f32([1, 2], [5.0, 6.0], mut budget)?
+    let empty = execute_cpu_operator(kernel_test_node(.Add, "Add"), [Option.Some(empty_a), Option.Some(empty_b)], kernel_test_output(.Float32, [0u64, 2u64].to_vec()), 8, mut budget)?
+    Tensor.release(move empty, mut budget)?
+    Tensor.release(move empty_a, mut budget)?
+    Tensor.release(move empty_b, mut budget)?
+
+    let dividend = Tensor.from_f32([3], [1.0, -1.0, 0.0], mut budget)?
+    let divisor = Tensor.from_f32([3], [0.0, 0.0, 0.0], mut budget)?
+    let quotient = execute_cpu_operator(kernel_test_node(.Div, "Div"), [Option.Some(dividend), Option.Some(divisor)], kernel_test_output(.Float32, [3u64].to_vec()), 8, mut budget)?
+    assert std.f32.is_infinite(Tensor.f32_at(quotient, 0)?)
+    assert Tensor.f32_at(quotient, 0)? > 0.0
+    assert Tensor.f32_at(quotient, 1)? < 0.0
+    assert std.f32.is_nan(Tensor.f32_at(quotient, 2)?)
+    Tensor.release(move quotient, mut budget)?
+    Tensor.release(move dividend, mut budget)?
+    Tensor.release(move divisor, mut budget)?
+}
+
+test "MatMul handles vector promotion batch broadcasting and zero inner dimensions" {
+    let budget = Budget.new(Limits { max_rank: 8, max_tensor_bytes: 4096, max_live_bytes: 16384 })
+    let va = Tensor.from_f32([2], [1.0, 2.0], mut budget)?
+    let vb = Tensor.from_f32([2], [3.0, 4.0], mut budget)?
+    let dot = execute_cpu_operator(kernel_test_node(.MatMul, "MatMul"), [Option.Some(va), Option.Some(vb)], kernel_test_output(.Float32, []), 8, mut budget)?
+    assert Tensor.f32_at(dot, 0)? == 11.0
+    Tensor.release(move dot, mut budget)?
+    Tensor.release(move va, mut budget)?
+    Tensor.release(move vb, mut budget)?
+    let matrix_left = Tensor.from_f32([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], mut budget)?
+    let vector_right = Tensor.from_f32([3], [1.0, 2.0, 3.0], mut budget)?
+    let matrix_vector = execute_cpu_operator(kernel_test_node(.MatMul, "MatMul"), [Option.Some(matrix_left), Option.Some(vector_right)], kernel_test_output(.Float32, [2u64].to_vec()), 8, mut budget)?
+    assert Tensor.f32_at(matrix_vector, 0)? == 14.0 && Tensor.f32_at(matrix_vector, 1)? == 32.0
+    Tensor.release(move matrix_vector, mut budget)?
+    Tensor.release(move matrix_left, mut budget)?
+    Tensor.release(move vector_right, mut budget)?
+
+    let vector_left = Tensor.from_f32([3], [1.0, 2.0, 3.0], mut budget)?
+    let matrix_right = Tensor.from_f32([3, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], mut budget)?
+    let vector_matrix = execute_cpu_operator(kernel_test_node(.MatMul, "MatMul"), [Option.Some(vector_left), Option.Some(matrix_right)], kernel_test_output(.Float32, [2u64].to_vec()), 8, mut budget)?
+    assert Tensor.f32_at(vector_matrix, 0)? == 22.0 && Tensor.f32_at(vector_matrix, 1)? == 28.0
+    Tensor.release(move vector_matrix, mut budget)?
+    Tensor.release(move vector_left, mut budget)?
+    Tensor.release(move matrix_right, mut budget)?
+
+    let a = Tensor.from_f32([2, 1, 2, 1], [1.0, 2.0, 3.0, 4.0], mut budget)?
+    let b = Tensor.from_f32([1, 3, 1, 2], [10.0, 20.0, 30.0, 40.0, 50.0, 60.0], mut budget)?
+    let batch = execute_cpu_operator(kernel_test_node(.MatMul, "MatMul"), [Option.Some(a), Option.Some(b)], kernel_test_output(.Float32, [2u64, 3u64, 2u64, 2u64].to_vec()), 8, mut budget)?
+    assert Tensor.f32_at(batch, 0)? == 10.0
+    assert Tensor.f32_at(batch, 7)? == 80.0
+    assert Tensor.f32_at(batch, 8)? == 50.0
+    assert Tensor.f32_at(batch, 23)? == 240.0
+    Tensor.release(move batch, mut budget)?
+    Tensor.release(move a, mut budget)?
+    Tensor.release(move b, mut budget)?
+    let rect_a = Tensor.from_f32([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], mut budget)?
+    let rect_b = Tensor.from_f32([3, 2], [7.0, 8.0, 9.0, 10.0, 11.0, 12.0], mut budget)?
+    let rectangular = execute_cpu_operator(kernel_test_node(.MatMul, "MatMul"), [Option.Some(rect_a), Option.Some(rect_b)], kernel_test_output(.Float32, [2u64, 2u64].to_vec()), 8, mut budget)?
+    assert Tensor.f32_at(rectangular, 0)? == 58.0
+    assert Tensor.f32_at(rectangular, 1)? == 64.0
+    assert Tensor.f32_at(rectangular, 2)? == 139.0
+    assert Tensor.f32_at(rectangular, 3)? == 154.0
+    Tensor.release(move rectangular, mut budget)?
+    Tensor.release(move rect_a, mut budget)?
+    Tensor.release(move rect_b, mut budget)?
+
+
+    let zero_a = Tensor.from_f32([2, 0], [], mut budget)?
+    let zero_b = Tensor.from_f32([0, 3], [], mut budget)?
+    let zero = execute_cpu_operator(kernel_test_node(.MatMul, "MatMul"), [Option.Some(zero_a), Option.Some(zero_b)], kernel_test_output(.Float32, [2u64, 3u64].to_vec()), 8, mut budget)?
+    for i in 0..6 { assert Tensor.f32_at(zero, i)? == 0.0 }
+    Tensor.release(move zero, mut budget)?
+    Tensor.release(move zero_a, mut budget)?
+    Tensor.release(move zero_b, mut budget)?
+}
+
+test "Gemm handles transpose flags alpha beta and optional C broadcasting" {
+    let budget = Budget.new(Limits { max_rank: 8, max_tensor_bytes: 4096, max_live_bytes: 16384 })
+    let a = Tensor.from_f32([2, 2], [1.0, 2.0, 3.0, 4.0], mut budget)?
+    let b = Tensor.from_f32([2, 2], [5.0, 6.0, 7.0, 8.0], mut budget)?
+    let c = Tensor.from_f32([2], [10.0, 20.0], mut budget)?
+    let gemm = kernel_test_node(.Gemm, "Gemm")
+    gemm.attributes = .Gemm { alpha: 2.0, beta: 0.5, trans_a: false, trans_b: false }
+    let output = execute_cpu_operator(gemm, [Option.Some(a), Option.Some(b), Option.Some(c)], kernel_test_output(.Float32, [2u64, 2u64].to_vec()), 8, mut budget)?
+    assert Tensor.f32_at(output, 0)? == 43.0
+    assert Tensor.f32_at(output, 1)? == 54.0
+    assert Tensor.f32_at(output, 2)? == 91.0
+    assert Tensor.f32_at(output, 3)? == 110.0
+    Tensor.release(move output, mut budget)?
+
+    let transposed = kernel_test_node(.Gemm, "Gemm")
+    transposed.attributes = .Gemm { alpha: 1.0, beta: 1.0, trans_a: true, trans_b: true }
+    let no_c = execute_cpu_operator(transposed, [Option.Some(a), Option.Some(b)], kernel_test_output(.Float32, [2u64, 2u64].to_vec()), 8, mut budget)?
+    assert Tensor.f32_at(no_c, 0)? == 23.0
+    assert Tensor.f32_at(no_c, 1)? == 31.0
+    assert Tensor.f32_at(no_c, 2)? == 34.0
+    assert Tensor.f32_at(no_c, 3)? == 46.0
+    Tensor.release(move no_c, mut budget)?
+    Tensor.release(move a, mut budget)?
+    Tensor.release(move b, mut budget)?
+    Tensor.release(move c, mut budget)?
+}
+
+test "Relu and stable Sigmoid preserve IEEE nonfinite behavior" {
+    let budget = Budget.new(Limits { max_rank: 8, max_tensor_bytes: 4096, max_live_bytes: 16384 })
+    let input = Tensor.from_f32([8], [0.0, -1.0, 1.0, std.f32.INFINITY, std.f32.NEG_INFINITY, std.f32.NAN, -1000.0, 1000.0], mut budget)?
+    let relu = execute_cpu_operator(kernel_test_node(.Relu, "Relu"), [Option.Some(input)], kernel_test_output(.Float32, [8u64].to_vec()), 8, mut budget)?
+    assert Tensor.f32_at(relu, 0)? == 0.0
+    assert Tensor.f32_at(relu, 1)? == 0.0
+    assert Tensor.f32_at(relu, 2)? == 1.0
+    assert Tensor.f32_at(relu, 3)? == std.f32.INFINITY
+    assert Tensor.f32_at(relu, 4)? == 0.0
+    assert std.f32.is_nan(Tensor.f32_at(relu, 5)?)
+    assert Tensor.f32_at(relu, 6)? == 0.0
+    assert Tensor.f32_at(relu, 7)? == 1000.0
+    Tensor.release(move relu, mut budget)?
+
+    let sigmoid = execute_cpu_operator(kernel_test_node(.Sigmoid, "Sigmoid"), [Option.Some(input)], kernel_test_output(.Float32, [8u64].to_vec()), 8, mut budget)?
+    assert Tensor.f32_at(sigmoid, 0)? == 0.5
+    assert kernel_near(Tensor.f32_at(sigmoid, 1)?, 0.26894143)
+    assert kernel_near(Tensor.f32_at(sigmoid, 2)?, 0.7310586)
+    assert Tensor.f32_at(sigmoid, 3)? == 1.0
+    assert Tensor.f32_at(sigmoid, 4)? == 0.0
+    assert std.f32.is_nan(Tensor.f32_at(sigmoid, 5)?)
+    assert Tensor.f32_at(sigmoid, 6)? == 0.0
+    assert Tensor.f32_at(sigmoid, 7)? == 1.0
+    Tensor.release(move sigmoid, mut budget)?
+    Tensor.release(move input, mut budget)?
+}
+
+test "Identity Reshape Transpose and Constant preserve typed tensor values" {
+    let budget = Budget.new(Limits { max_rank: 8, max_tensor_bytes: 4096, max_live_bytes: 16384 })
+    let ints = Tensor.from_i64([2], [7, -3], mut budget)?
+    let identity = execute_cpu_operator(kernel_test_node(.Identity, "Identity"), [Option.Some(ints)], kernel_test_output(.Int64, [2u64].to_vec()), 8, mut budget)?
+    assert Tensor.i64_at(identity, 0)? == 7 && Tensor.i64_at(identity, 1)? == -3
+    Tensor.release(move identity, mut budget)?
+    Tensor.release(move ints, mut budget)?
+    let floats = Tensor.from_f32([2], [1.25, -4.5], mut budget)?
+    let float_identity = execute_cpu_operator(kernel_test_node(.Identity, "Identity"), [Option.Some(floats)], kernel_test_output(.Float32, [2u64].to_vec()), 8, mut budget)?
+    assert Tensor.f32_at(float_identity, 0)? == 1.25 && Tensor.f32_at(float_identity, 1)? == -4.5
+    Tensor.release(move float_identity, mut budget)?
+    Tensor.release(move floats, mut budget)?
+
+    let data = Tensor.from_f32([2, 2], [1.0, 2.0, 3.0, 4.0], mut budget)?
+    let requested = Tensor.from_i64([1], [4], mut budget)?
+    let reshape = execute_cpu_operator(kernel_test_node(.Reshape, "Reshape"), [Option.Some(data), Option.Some(requested)], kernel_test_output(.Float32, [4u64].to_vec()), 8, mut budget)?
+    assert Tensor.f32_at(reshape, 0)? == 1.0 && Tensor.f32_at(reshape, 3)? == 4.0
+    Tensor.release(move reshape, mut budget)?
+    Tensor.release(move data, mut budget)?
+    Tensor.release(move requested, mut budget)?
+    let inferred_data = Tensor.from_f32([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], mut budget)?
+    let inferred_shape = Tensor.from_i64([2], [0, -1], mut budget)?
+    let inferred = execute_cpu_operator(kernel_test_node(.Reshape, "Reshape"), [Option.Some(inferred_data), Option.Some(inferred_shape)], kernel_test_output(.Float32, [2u64, 3u64].to_vec()), 8, mut budget)?
+    assert Tensor.f32_at(inferred, 0)? == 1.0 && Tensor.f32_at(inferred, 5)? == 6.0
+    Tensor.release(move inferred, mut budget)?
+    Tensor.release(move inferred_data, mut budget)?
+    Tensor.release(move inferred_shape, mut budget)?
+
+    let matrix = Tensor.from_f32([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], mut budget)?
+    let transpose_node = kernel_test_node(.Transpose, "Transpose")
+    transpose_node.attributes = .Transpose { perm: [1u64, 0u64].to_vec() }
+    let transpose = execute_cpu_operator(transpose_node, [Option.Some(matrix)], kernel_test_output(.Float32, [3u64, 2u64].to_vec()), 8, mut budget)?
+    assert Tensor.f32_at(transpose, 0)? == 1.0
+    assert Tensor.f32_at(transpose, 1)? == 4.0
+    assert Tensor.f32_at(transpose, 5)? == 6.0
+    Tensor.release(move transpose, mut budget)?
+    Tensor.release(move matrix, mut budget)?
+    let scalar = Tensor.from_f32([], [9.0], mut budget)?
+    let scalar_node = kernel_test_node(.Transpose, "Transpose")
+    scalar_node.attributes = .Transpose { perm: [] }
+    let scalar_output = execute_cpu_operator(scalar_node, [Option.Some(scalar)], kernel_test_output(.Float32, []), 8, mut budget)?
+    assert Tensor.f32_at(scalar_output, 0)? == 9.0
+    Tensor.release(move scalar_output, mut budget)?
+    Tensor.release(move scalar, mut budget)?
+
+    let invalid_input = Tensor.from_f32([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], mut budget)?
+    let invalid_node = kernel_test_node(.Transpose, "Transpose")
+    invalid_node.attributes = .Transpose { perm: [0u64, 0u64].to_vec() }
+    let invalid_error: Option<OnnxError> = try {
+        let _ = execute_cpu_operator(invalid_node, [Option.Some(invalid_input)], kernel_test_output(.Float32, [3u64, 2u64].to_vec()), 8, mut budget)?
+        .None
+    } catch {
+        value => .Some(value),
+    }
+    assert invalid_error is .Some(.InvalidShape { .. })
+    Tensor.release(move invalid_input, mut budget)?
+
+
+    let constant_node = kernel_test_node(.Constant, "Constant")
+    constant_node.attributes = .Constant {
+        value_spec: TensorSpec { name: "", dtype: .Float32, shape: [2u64].to_vec() },
+        float_values: [1.5f32, -2.0f32].to_vec(),
+        int64_values: [],
+    }
+    let constant = execute_cpu_operator(constant_node, [], kernel_test_output(.Float32, [2u64].to_vec()), 8, mut budget)?
+    assert Tensor.f32_at(constant, 0)? == 1.5 && Tensor.f32_at(constant, 1)? == -2.0
+    Tensor.release(move constant, mut budget)?
+    let integer_constant_node = kernel_test_node(.Constant, "Constant")
+    integer_constant_node.attributes = .Constant {
+        value_spec: TensorSpec { name: "", dtype: .Int64, shape: [2u64].to_vec() },
+        float_values: [],
+        int64_values: [-8i64, 4i64].to_vec(),
+    }
+    let integer_constant = execute_cpu_operator(integer_constant_node, [], kernel_test_output(.Int64, [2u64].to_vec()), 8, mut budget)?
+    assert Tensor.i64_at(integer_constant, 0)? == -8 && Tensor.i64_at(integer_constant, 1)? == 4
+    Tensor.release(move integer_constant, mut budget)?
+}
+
+test "Softmax uses selected axes stable subtraction and explicit nonfinite propagation" {
+    let budget = Budget.new(Limits { max_rank: 8, max_tensor_bytes: 4096, max_live_bytes: 16384 })
+    let input = Tensor.from_f32([2, 3], [1000.0, 1001.0, 1002.0, 0.0, 0.0, 0.0], mut budget)?
+    let softmax_node = kernel_test_node(.Softmax, "Softmax")
+    softmax_node.attributes = .Softmax { axis: 1 }
+    let output = execute_cpu_operator(softmax_node, [Option.Some(input)], kernel_test_output(.Float32, [2u64, 3u64].to_vec()), 8, mut budget)?
+    assert kernel_near(Tensor.f32_at(output, 0)?, 0.09003057)
+    assert kernel_near(Tensor.f32_at(output, 1)?, 0.24472847)
+    assert kernel_near(Tensor.f32_at(output, 2)?, 0.66524096)
+    assert kernel_near(Tensor.f32_at(output, 3)?, 1.0 / 3.0)
+    Tensor.release(move output, mut budget)?
+    Tensor.release(move input, mut budget)?
+
+    let nonfinite = Tensor.from_f32([3, 2], [std.f32.NAN, 0.0, std.f32.INFINITY, 1.0, std.f32.NEG_INFINITY, std.f32.NEG_INFINITY], mut budget)?
+    let nan_output = execute_cpu_operator(softmax_node, [Option.Some(nonfinite)], kernel_test_output(.Float32, [3u64, 2u64].to_vec()), 8, mut budget)?
+    for i in 0..6 { assert std.f32.is_nan(Tensor.f32_at(nan_output, i)?) }
+    Tensor.release(move nan_output, mut budget)?
+    Tensor.release(move nonfinite, mut budget)?
+    let axis_input = Tensor.from_f32([2, 2], [0.0, 0.0, 1.0, 1.0], mut budget)?
+    let axis_node = kernel_test_node(.Softmax, "Softmax")
+    axis_node.attributes = .Softmax { axis: 0 }
+    let axis_output = execute_cpu_operator(axis_node, [Option.Some(axis_input)], kernel_test_output(.Float32, [2u64, 2u64].to_vec()), 8, mut budget)?
+    assert kernel_near(Tensor.f32_at(axis_output, 0)?, 0.26894143)
+    assert kernel_near(Tensor.f32_at(axis_output, 1)?, 0.26894143)
+    assert kernel_near(Tensor.f32_at(axis_output, 2)?, 0.7310586)
+    Tensor.release(move axis_output, mut budget)?
+    Tensor.release(move axis_input, mut budget)?
+
+    let empty = Tensor.from_f32([2, 0], [], mut budget)?
+    let empty_node = kernel_test_node(.Softmax, "Softmax")
+    empty_node.attributes = .Softmax { axis: 1 }
+    let empty_output = execute_cpu_operator(empty_node, [Option.Some(empty)], kernel_test_output(.Float32, [2u64, 0u64].to_vec()), 8, mut budget)?
+    Tensor.release(move empty_output, mut budget)?
+    Tensor.release(move empty, mut budget)?
+}
+
+test "CPU operator preflight rejects oversized outputs before reserving bytes" {
+    let budget = Budget.new(Limits { max_rank: 8, max_tensor_bytes: 4, max_live_bytes: 4 })
+    let node = kernel_test_node(.Constant, "Constant")
+    node.attributes = .Constant {
+        value_spec: TensorSpec { name: "", dtype: .Float32, shape: [2u64].to_vec() },
+        float_values: [1.0f32, 2.0f32].to_vec(),
+        int64_values: [],
+    }
+    let error: Option<OnnxError> = try {
+        let _ = execute_cpu_operator(node, [], kernel_test_output(.Float32, [2u64].to_vec()), 8, mut budget)?
+        .None
+    } catch {
+        value => Option.Some(value),
+    }
+    assert error is .Some(.Tensor { error: .TensorTooLarge })
+    let small_node = kernel_test_node(.Constant, "Constant")
+    small_node.attributes = .Constant {
+        value_spec: TensorSpec { name: "", dtype: .Float32, shape: [1u64].to_vec() },
+        float_values: [3.0f32].to_vec(),
+        int64_values: [],
+    }
+    let small_output = execute_cpu_operator(small_node, [], kernel_test_output(.Float32, [1u64].to_vec()), 8, mut budget)?
+    assert Tensor.f32_at(small_output, 0)? == 3.0
+    Tensor.release(move small_output, mut budget)?
+}
+
+test "CPU kernels reject incompatible broadcasting and invalid Softmax axes" {
+    let budget = Budget.new(Limits { max_rank: 8, max_tensor_bytes: 4096, max_live_bytes: 16384 })
+    let a = Tensor.from_f32([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], mut budget)?
+    let b = Tensor.from_f32([2, 2], [1.0, 2.0, 3.0, 4.0], mut budget)?
+    let broadcast_error: Option<OnnxError> = try {
+        let _ = execute_cpu_operator(kernel_test_node(.Add, "Add"), [Option.Some(a), Option.Some(b)], kernel_test_output(.Float32, [2u64, 3u64].to_vec()), 8, mut budget)?
+        .None
+    } catch {
+        value => .Some(value),
+    }
+    assert broadcast_error is .Some(.InvalidShape { .. })
+    Tensor.release(move a, mut budget)?
+    Tensor.release(move b, mut budget)?
+    let matmul_a = Tensor.from_f32([2, 3], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0], mut budget)?
+    let matmul_b = Tensor.from_f32([4, 2], [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0], mut budget)?
+    let matmul_error: Option<OnnxError> = try {
+        let _ = execute_cpu_operator(kernel_test_node(.MatMul, "MatMul"), [Option.Some(matmul_a), Option.Some(matmul_b)], kernel_test_output(.Float32, [2u64, 2u64].to_vec()), 8, mut budget)?
+        .None
+    } catch {
+        value => .Some(value),
+    }
+    assert matmul_error is .Some(.InvalidShape { .. })
+    Tensor.release(move matmul_a, mut budget)?
+    Tensor.release(move matmul_b, mut budget)?
+
+    let input = Tensor.from_f32([2, 2], [0.0, 1.0, 2.0, 3.0], mut budget)?
+    let node = kernel_test_node(.Softmax, "Softmax")
+    node.attributes = .Softmax { axis: 2 }
+    let axis_error: Option<OnnxError> = try {
+        let _ = execute_cpu_operator(node, [Option.Some(input)], kernel_test_output(.Float32, [2u64, 2u64].to_vec()), 8, mut budget)?
+        .None
+    } catch {
+        value => .Some(value),
+    }
+    assert axis_error is .Some(.InvalidShape { .. })
+    Tensor.release(move input, mut budget)?
+}

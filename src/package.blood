@@ -1,0 +1,7 @@
+Package {
+    name: "bloodrt"
+    version: "0.1.0"
+    entry: "bloodrt.main"
+    deps: [Dep { name: "proto", source: .Blood }, Dep { name: "graph", source: .Blood }]
+    caps: [.Env, .Fs, .Stdio]
+}

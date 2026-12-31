@@ -1,0 +1,271 @@
+namespace bloodrt
+
+@derive(Copy, Eq)
+pub struct WireLimits {
+    pub max_message_bytes: u64 = 67_108_864
+    pub max_fields: u64 = 1_000_000
+    pub max_depth: u64 = 32
+}
+
+@inline(always)
+pub fn WireLimits.mvp() -> WireLimits { WireLimits {} }
+
+@derive(Copy)
+pub struct WireBudget {
+    priv max_fields: u64
+    priv total_fields: u64
+}
+
+@inline(always)
+pub fn WireBudget.new(limits: WireLimits) -> WireBudget {
+    WireBudget { max_fields: limits.max_fields, total_fields: 0 }
+}
+
+@inline(always)
+pub fn WireBudget.total_fields(budget: WireBudget) -> u64 { budget.total_fields }
+
+pub struct WireReader {
+    priv inner: proto.Reader
+}
+
+@inline(always)
+pub fn WireReader.new(data: [u8], limits: WireLimits) -> WireReader fails { proto.Error } {
+    let options = proto.Options {
+        max_message_bytes: limits.max_message_bytes,
+        max_depth: limits.max_depth,
+        max_fields: limits.max_fields,
+        max_unknown_bytes: 0,
+        discard_unknown: true,
+    }
+    WireReader { inner: proto.Reader.new(data, options)? }
+}
+
+priv fn count_group_fields(reader: proto.Reader, data: [u8], field: proto.Field, mut budget: WireBudget) fails { proto.Error } {
+    let group = WireReader { inner: reader.group(data, field)? }
+    while group.next(data, mut budget)? is .Some(_) {}
+    if budget.total_fields >= budget.max_fields {
+        fail proto.Error { at: field.end(), fault: proto.Fault.FieldLimit { max: budget.max_fields } }
+    }
+    budget.total_fields += 1
+}
+
+/// Returns the next wire field and charges all keys, including nested groups, to one document budget.
+/// Reader and budget state are committed only when the complete field and its group contents fit.
+pub fn WireReader.next(mut reader: WireReader, data: [u8], mut budget: WireBudget) -> Option<proto.Field> fails { proto.Error } {
+    if reader.inner.is_empty() { return .None }
+    let at = reader.inner.at()
+    if budget.total_fields >= budget.max_fields {
+        fail proto.Error { at, fault: proto.Fault.FieldLimit { max: budget.max_fields } }
+    }
+
+    let candidate = reader.inner
+    let candidate_budget = budget
+    let .Some(field) = candidate.next(data)? else { return .None }
+    candidate_budget.total_fields += 1
+    if field.wire() == .StartGroup {
+        count_group_fields(candidate, data, field, mut candidate_budget)?
+    }
+
+    reader.inner = candidate
+    budget.total_fields = candidate_budget.total_fields
+    .Some(field)
+}
+
+@inline(always)
+pub fn WireReader.child(reader: WireReader, data: [u8], field: proto.Field) -> WireReader fails { proto.Error } {
+    WireReader { inner: reader.inner.child(data, field)? }
+}
+
+@inline(always)
+priv fn WireReader.uint64(reader: WireReader, data: [u8], field: proto.Field) -> u64 fails { proto.Error } {
+    reader.inner.uint64(data, field)?
+}
+
+@inline(always)
+pub fn WireReader.int64(reader: WireReader, data: [u8], field: proto.Field) -> i64 fails { proto.Error } {
+    reader.inner.int64(data, field)?
+}
+
+@inline(always)
+pub fn WireReader.int32(reader: WireReader, data: [u8], field: proto.Field) -> i32 fails { proto.Error } {
+    reader.inner.int32(data, field)?
+}
+
+@inline(always)
+pub fn WireReader.float(reader: WireReader, data: [u8], field: proto.Field) -> f32 fails { proto.Error } {
+    reader.inner.float(data, field)?
+}
+
+@inline(always)
+pub fn WireReader.bytes_view(reader: WireReader, data: [u8], field: proto.Field) -> [u8] fails { proto.Error } {
+    reader.inner.bytes_view(data, field)?
+}
+
+@inline(always)
+pub fn WireReader.string(reader: WireReader, data: [u8], field: proto.Field) -> str fails { proto.Error } {
+    reader.inner.string(data, field)?
+}
+
+@inline(always)
+priv fn WireReader.read_repeated_uint32(reader: WireReader, data: [u8], field: proto.Field, mut out: Vec<u32>) fails { proto.Error } {
+    reader.inner.read_repeated_uint32(data, field, mut out)?
+}
+
+
+@inline(always)
+pub fn WireReader.read_repeated_int64(reader: WireReader, data: [u8], field: proto.Field, mut out: Vec<i64>) fails { proto.Error } {
+    reader.inner.read_repeated_int64(data, field, mut out)?
+}
+
+@inline(always)
+pub fn WireReader.read_repeated_float(reader: WireReader, data: [u8], field: proto.Field, mut out: Vec<f32>) fails { proto.Error } {
+    reader.inner.read_repeated_float(data, field, mut out)?
+}
+
+@inline(always)
+priv fn WireReader.keep_unknown(reader: WireReader, data: [u8], field: proto.Field, mut out: proto.UnknownFields) fails { proto.Error } {
+    reader.inner.keep_unknown(data, field, mut out)?
+}
+priv fn wire_next_error(data: [u8], limits: WireLimits) -> Option<proto.Error> {
+    try {
+        let reader = WireReader.new(data, limits)?
+        let budget = WireBudget.new(limits)
+        let _ = WireReader.next(mut reader, data, mut budget)?
+        Option.None
+    } catch {
+        error => Option.Some(error),
+    }
+}
+
+priv fn wire_field(mut reader: WireReader, data: [u8], mut budget: WireBudget) -> proto.Field fails { proto.Error } {
+    let .Some(field) = WireReader.next(mut reader, data, mut budget)? else {
+        fail proto.Error { at: 0, fault: .InvalidKey { value: 0 } }
+    }
+    field
+}
+
+test "wire limits bound message bytes and initialize a document budget" {
+    let limits = WireLimits.mvp()
+    assert limits.max_message_bytes == 67_108_864
+    assert limits.max_fields == 1_000_000
+    assert limits.max_depth == 32
+    assert WireBudget.total_fields(WireBudget.new(limits)) == 0
+
+    assert wire_next_error([0x08u8, 0x01u8], WireLimits { max_message_bytes: 1 })
+        == Option.Some(proto.Error { at: 0, fault: .MessageTooLarge { size: 2, max: 1 } })
+}
+
+test "wire reader returns every wire type and charges fields" {
+    let writer = proto.Writer.new()
+    writer.uint64(1, 150)
+    writer.fixed64(2, 0x0102_0304_0506_0708u64)
+    writer.string(3, "onnx")
+    writer.fixed32(4, 0x1234_5678u32)
+    let bytes = writer.finish()
+    let data = bytes.view_of()
+    let limits = WireLimits.mvp()
+    let reader = WireReader.new(data, limits)?
+    let budget = WireBudget.new(limits)
+
+    let varint = wire_field(mut reader, data, mut budget)?
+    assert varint.number() == 1 && varint.wire() == .Varint
+    assert WireReader.uint64(reader, data, varint)? == 150
+
+    let fixed64 = wire_field(mut reader, data, mut budget)?
+    assert fixed64.number() == 2 && fixed64.wire() == .Fixed64
+    assert proto.Field.payload(fixed64, data) == [0x08u8, 0x07u8, 0x06u8, 0x05u8, 0x04u8, 0x03u8, 0x02u8, 0x01u8]
+
+    let text = wire_field(mut reader, data, mut budget)?
+    assert text.number() == 3 && text.wire() == .LengthDelimited
+    assert WireReader.bytes_view(reader, data, text)? == [0x6fu8, 0x6eu8, 0x6eu8, 0x78u8]
+    assert WireReader.string(reader, data, text)? == "onnx"
+
+    let fixed32 = wire_field(mut reader, data, mut budget)?
+    assert fixed32.number() == 4 && fixed32.wire() == .Fixed32
+    assert proto.Field.payload(fixed32, data) == [0x78u8, 0x56u8, 0x34u8, 0x12u8]
+    assert WireReader.next(mut reader, data, mut budget)? is .None
+    assert WireBudget.total_fields(budget) == 4
+}
+
+test "packed and unpacked repeated values decode while unknown fields are discarded" {
+    let writer = proto.Writer.new()
+    writer.packed_uint32(4, [3u32, 270u32])
+    writer.uint32(4, 7u32)
+    writer.string(90, "future")
+    let bytes = writer.finish()
+    let data = bytes.view_of()
+    let limits = WireLimits.mvp()
+    let reader = WireReader.new(data, limits)?
+    let budget = WireBudget.new(limits)
+    let values: Vec<u32> = []
+    let unknown = proto.UnknownFields.empty()
+
+    let packed = wire_field(mut reader, data, mut budget)?
+    WireReader.read_repeated_uint32(reader, data, packed, mut values)?
+    let unpacked = wire_field(mut reader, data, mut budget)?
+    WireReader.read_repeated_uint32(reader, data, unpacked, mut values)?
+    let ignored = wire_field(mut reader, data, mut budget)?
+    assert ignored.number() == 90
+    WireReader.keep_unknown(reader, data, ignored, mut unknown)?
+
+    assert values.len() == 3
+    assert values[0] == 3 && values[1] == 270 && values[2] == 7
+    assert proto.UnknownFields.is_empty(unknown)
+    assert WireBudget.total_fields(budget) == 3
+}
+
+test "malformed keys lengths and varints return typed wire errors" {
+    assert wire_next_error([0x0eu8], WireLimits.mvp())
+        == Option.Some(proto.Error { at: 0, fault: .InvalidWireType { wire: 6 } })
+    assert wire_next_error([0x08u8, 0x80u8], WireLimits.mvp())
+        == Option.Some(proto.Error { at: 1, fault: .TruncatedVarint })
+    assert wire_next_error([0x0au8, 0x05u8, 0x01u8, 0x02u8], WireLimits.mvp())
+        == Option.Some(proto.Error { at: 1, fault: .LengthOutOfBounds { length: 5, remaining: 2 } })
+}
+
+test "document field budget spans nested messages and group contents" {
+    let limits = WireLimits { max_fields: 2 }
+    let nested: [u8] = [0x0au8, 0x04u8, 0x08u8, 0x01u8, 0x10u8, 0x02u8]
+    let reader = WireReader.new(nested, limits)?
+    let budget = WireBudget.new(limits)
+    let parent = wire_field(mut reader, nested, mut budget)?
+    let child = WireReader.child(reader, nested, parent)?
+    let first = wire_field(mut child, nested, mut budget)?
+    assert first.number() == 1
+    assert WireBudget.total_fields(budget) == 2
+    assert try { let _ = WireReader.next(mut child, nested, mut budget)?; false } catch {
+        proto.Error { at: 4, fault: .FieldLimit { max: 2 }, .. } => true
+        proto.Error { .. } => false
+    }
+
+    let group_writer = proto.Writer.new()
+    group_writer.group(1, [0x10u8, 0x01u8])
+    group_writer.uint64(2, 42)
+    let group_bytes = group_writer.finish()
+    let group_data = group_bytes.view_of()
+    let group_limits = WireLimits { max_fields: 3 }
+    let group_reader = WireReader.new(group_data, group_limits)?
+    let group_budget = WireBudget.new(group_limits)
+    let group = wire_field(mut group_reader, group_data, mut group_budget)?
+    assert group.wire() == .StartGroup
+    assert WireBudget.total_fields(group_budget) == 3
+    assert try { let _ = WireReader.next(mut group_reader, group_data, mut group_budget)?; false } catch {
+        proto.Error { at: 4, fault: .FieldLimit { max: 3 }, .. } => true
+        proto.Error { .. } => false
+    }
+}
+
+test "child readers honor the configured nesting depth" {
+    let writer = proto.Writer.new()
+    writer.message(1, [0x08u8, 0x01u8])
+    let bytes = writer.finish()
+    let data = bytes.view_of()
+    let limits = WireLimits { max_depth: 0 }
+    let reader = WireReader.new(data, limits)?
+    let budget = WireBudget.new(limits)
+    let parent = wire_field(mut reader, data, mut budget)?
+    assert try { let _ = WireReader.child(reader, data, parent)?; false } catch {
+        proto.Error { at: 0, fault: .DepthLimit { max: 0 }, .. } => true
+        proto.Error { .. } => false
+    }
+}

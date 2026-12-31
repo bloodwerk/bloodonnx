@@ -1,0 +1,4 @@
+namespace bloodrt
+
+// Tensor tests are colocated with tensor.blood to exercise private helpers.
+
